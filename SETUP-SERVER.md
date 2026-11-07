@@ -278,6 +278,19 @@ printf '[Service]\nEnvironment=MEDIA_ORIGIN=off\n' > /etc/systemd/system/noid-wa
 systemctl daemon-reload && systemctl restart noid-wallet-api
 ```
 
+Publishing new collection and NFT names and pictures (NOID 1.3) needs the
+receipt tool (`tools/receipt`, built from Parano1d's own `noid_chain` code).
+It needs glibc 2.38 or newer (Ubuntu 24.04+; check with `ldd --version`).
+Copy the built `noid-receipt` file to the server (like step 3), then on the
+**Server**:
+```sh
+install -m 0755 -o root -g root /root/noid-receipt /usr/local/bin/noid-receipt
+echo '{}' | /usr/local/bin/noid-receipt; echo "exit $?"   # prints an input error and exit 1: it runs
+systemctl restart noid-wallet-api
+journalctl -u noid-wallet-api -n 20 --no-pager | grep publishing   # "publishing ...: on"
+```
+Without the tool the API keeps running and phones see that publishing is off.
+
 Tell phones about a new NOID version (they show a banner linking to
 noidusa.com). `APP_MIN_VERSION` is for releases older versions can't work
 without, such as a network upgrade:

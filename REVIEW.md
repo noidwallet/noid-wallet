@@ -248,6 +248,56 @@ The phone verifies the server's chain of block headers itself.
   marked as NFTs, and the amount is masked when the balance is hidden.
   Only transfers indexed after the server update have rows (no backfill).
 
+## NFT collections, minting and token burns (1.3)
+
+- Planner: `POST /v1/native/prepare` also asks the node's stateless planner
+  for `create_collection`, `mint_nft` / `mint_nfts` (at most 20 NFTs) and
+  `burn_token` plans, built from checked fields only (`backend/src/native.ts`).
+- `core/src/native_actions.rs` decodes the plan with official `noid_tx`, runs
+  `NativeIntent::checked` (through the shared `decode_plan` in
+  `native_send.rs`) and refuses unless:
+  - plain NOID inputs are this address's, and the only plain output is at
+    most one NOID change back here;
+  - collection: no record inputs, exactly one new collection record created
+    by this address with the requested size, zero issued and the requested
+    metadata hash;
+  - mint: exactly one input record, a collection this address created (the
+    requested one); outputs are that collection record with only
+    `issued_items` advanced by the minted count, and one NFT per requested
+    metadata hash with the next serials, owned by this address, unlocked;
+    the official transition reports the same NFT count;
+  - burn (`RedeemToken`, the official redemption): only this address's
+    spendable balances of the requested token and its one reserve record;
+    outputs are the reserve with exactly the burned units and the paid NOID
+    removed (other fields unchanged), at most one unlocked token change back
+    here; the official transition's redeemed units equal the request, and
+    the review shows the NOID backing paid back.
+- The wallet fee is one plain output (0.05 NOID per collection, 0.01 per
+  NFT, 0.005 per burn), added by the same `add_wallet_fee` as token sends:
+  the extra network fee and the fee come from the NOID change, the official
+  check runs again, and only then the official V4 proof. Checked on real
+  mainnet planner plans (collection, single and batch mint, burn).
+- Names and pictures: on chain a collection or NFT commits to a metadata
+  hash. `core/src/media.rs` builds the manifest and PNG exactly like the
+  official wallet (same pinned `image` crate, same limits and hash domains).
+  The public media service (`tradedata.parano1d.org`) only stores details
+  with a receipt of a confirmed transaction that created them, and the node
+  serves no receipts to clients and full blocks for about 42 blocks. So right
+  after building, the phone hands the server its intent and the details
+  (`app/src/lib/publishQueue.ts`, retried for 40 minutes). After two
+  confirmations the server fetches the block and builds the receipt with
+  `tools/receipt` (noid_chain's own builder logic: canonical pages and Merkle
+  path from the block, openings from the phone's intent, whose pages must
+  equal the block's), checks it with `noid_chain`'s receipt checks and its
+  node's `verifyReceipt`, and publishes only the items the receipt binds
+  (`backend/src/publish.ts`). The media service and every wallet check
+  everything again. Bounded: 20 items and 4 intents per transaction, 300 MB
+  of queued pictures in all, pictures deleted once final.
+- Review questions: anything a consensus-valid collection, mint or burn plan
+  could still do that the review does not show? Is building native receipts
+  from the client's intent (as the official web wallet's receipt endpoint
+  appears to) the intended route for third-party wallets?
+
 ## Known limits
 
 - Privacy: the server sees which addresses a phone asks about and its IP.
