@@ -120,6 +120,10 @@ export interface PendingTx {
   /** Chain height it was built at (it can be mined until its epoch ends). */
   builtAtHeight?: number;
   inputSlots: number[];
+  /** Token, NFT and collection records it spends (collections, mints, burns). */
+  recordSlots?: number[];
+  /** Which action, for refusals that spent records only ("burn:<token id>"). */
+  refusalScope?: string;
   /** Origin ids of the input coins (same order), so a reused slot number is never mistaken for them. */
   inputIds?: string[];
   outputSlots: number[];

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { ApiError, type Api, type NativePrepareBody } from './api';
 import type { BuiltNativeAction, NativeAction, NativeActionReview } from './core';
 import { ActionFeeChanged, executeNativeAction, reviewNativeAction, walletFeeOf } from './nativeActions';
-import { checkRefusals, resetRefusals, SubmitUnknown } from './send';
+import { checkRefusals, RefusedButSpent, resetRefusals, SubmitUnknown } from './send';
 import type { PendingTx } from './storage';
 import { BURN_WALLET_FEE, COLLECTION_WALLET_FEE, MINT_WALLET_FEE_PER_NFT } from './walletFee';
 
@@ -183,12 +183,32 @@ test('execute: a refused burn that spent no NOID still makes the next one reuse 
   const noNoid = { noidInputs: [], recordInputSlots: [3, 2] };
   const h = harness(burn, { submits: ['rejected'], built: noNoid });
   await assert.rejects(executeNativeAction(h.c));
-  // A different reserve record (the first burn may have confirmed): refused.
-  assert.throws(() => checkRefusals(ME, [], [], Date.now(), 290_000, [9, 8]), /refused/);
+  const scope = `burn:${ASSET}`;
+  // A different reserve record: the first burn may have confirmed. Say so.
+  assert.throws(() => checkRefusals(ME, [], [], Date.now(), 290_000, { slots: [9, 8], scope }), (e) => e instanceof RefusedButSpent && e.missing);
   // The same reserve record: only one of the two can ever confirm.
-  assert.doesNotThrow(() => checkRefusals(ME, [], [], Date.now(), 290_000, [3, 5]));
-  // Plain NOID payments aren't blocked by a records-only refusal.
+  assert.doesNotThrow(() => checkRefusals(ME, [], [], Date.now(), 290_000, { slots: [3, 5], scope }));
+  // Plain NOID payments and other actions aren't blocked by it.
   assert.doesNotThrow(() => checkRefusals(ME, [{ slotIndex: 7, value: 1, creationId: '1' }], [7], Date.now(), 290_000));
+  assert.doesNotThrow(() => checkRefusals(ME, [], [7], Date.now(), 290_000, { slots: [] }));
+  assert.doesNotThrow(() => checkRefusals(ME, [], [], Date.now(), 290_000, { slots: [9], scope: `burn:${'b'.repeat(64)}` }));
+});
+
+test('background refusal of a burn that spent no NOID is remembered by its records', async () => {
+  resetRefusals();
+  const { reconcileOne } = await import('./send');
+  const p: PendingTx = {
+    txid: 'a'.repeat(64), kind: 'burn', state: 'submitting', intentHex: 'ab', to: null, amount: 0, fee: 1, inputSlots: [],
+    recordSlots: [3, 2], refusalScope: `burn:${ASSET}`, outputSlots: [], createdAt: 0, builtAtHeight: 290_000,
+  };
+  const api = {
+    tx: async () => ({ txid: p.txid, status: 'unknown' }),
+    submit: async () => {
+      throw new ApiError('rejected', 'no', 422, false);
+    },
+  } as unknown as Api;
+  assert.equal(await reconcileOne(api, p, ME), null);
+  assert.throws(() => checkRefusals(ME, [], [], Date.now(), 290_000, { slots: [9], scope: `burn:${ASSET}` }), /refused/);
 });
 
 test('execute: refuses while another transaction is unresolved', async () => {

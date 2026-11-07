@@ -59,6 +59,8 @@ const LAST_CHANCE_DEPTH = 40;
 const WAIT_MS = 90 * 60 * 1000;
 /** Publishing gives up on what is left after this long. */
 const PUBLISH_DEADLINE_MS = 6 * 60 * 60 * 1000;
+/** After the receipt, items the phone hasn't handed over yet are awaited this long. */
+const LATE_ITEMS_MS = 45 * 60 * 1000;
 const MAX_PUBLISH_ATTEMPTS = 8;
 const KEEP_DONE_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -212,6 +214,11 @@ export function checkItem(body: Body): CheckedItem {
 }
 
 export function migratePublish(db: Db) {
+  // The first layout (never in a release) kept intents in their own table:
+  // its queue is disposable, so it is rebuilt.
+  const cols = db.prepare("PRAGMA table_info(publish_jobs)").all() as { name: string }[];
+  if (cols.length > 0 && !cols.some((c) => c.name === "bound")) db.exec("DROP TABLE IF EXISTS publish_items; DROP TABLE publish_jobs;");
+  db.exec("DROP TABLE IF EXISTS publish_intents");
   db.exec(`
     CREATE TABLE IF NOT EXISTS publish_jobs (
       txid TEXT PRIMARY KEY,
@@ -314,6 +321,11 @@ export class Publisher {
       }
       if (!Array.isArray(checked.bound)) return "unbound";
       bound = checked.bound;
+      // A job opens only for an item the transaction creates.
+      if (!bound.some((b) => b.kind === item.kind && b.metadata_hash === item.metadataHash)) return "unbound";
+      // Checked again after the waits above, so concurrent requests can't pass the caps.
+      const activeNow = (this.db.prepare("SELECT COUNT(*) AS n FROM publish_jobs WHERE state IN ('waiting', 'publishing')").get() as { n: number }).n;
+      if (activeNow >= MAX_ACTIVE_JOBS || this.pendingBytes() + item.intentHex.length > MAX_PENDING_BYTES) return "full";
       const t = this.now();
       this.db
         .prepare("INSERT OR IGNORE INTO publish_jobs (txid, created_at, state, intent_hex, bound, updated_at) VALUES (?, ?, 'waiting', ?, ?, ?)")
@@ -481,7 +493,13 @@ export class Publisher {
       }
     }
     const left = (this.db.prepare("SELECT COUNT(*) AS n FROM publish_items WHERE txid = ? AND state = 'queued'").get(txid) as { n: number }).n;
-    if (left === 0) this.setJob(txid, { state: "done", intent_hex: null });
+    if (left > 0) return;
+    // Done once every item the transaction creates has arrived and is final,
+    // or the phone had its chance to hand over the rest.
+    const row = this.db.prepare("SELECT bound, published_from FROM publish_jobs WHERE txid = ?").get(txid) as { bound: string; published_from: number | null };
+    const have = new Set((this.db.prepare("SELECT metadata_hash FROM publish_items WHERE txid = ?").all(txid) as { metadata_hash: string }[]).map((r) => r.metadata_hash));
+    const all = (JSON.parse(row.bound) as Bound[]).every((b) => have.has(b.metadata_hash));
+    if (all || (row.published_from !== null && t - row.published_from > LATE_ITEMS_MS)) this.setJob(txid, { state: "done", intent_hex: null });
   }
 
   private async post(upload: Upload): Promise<PostResult> {

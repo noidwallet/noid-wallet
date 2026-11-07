@@ -128,19 +128,20 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
     }
     const noidSlots = built.noidInputs.map((i) => i.slotIndex);
     const recordSlots = built.recordInputSlots;
+    const scope = c.action.kind === 'burnToken' ? `burn:${c.action.assetId}` : undefined;
     const locked = pendingInputs(c.pending);
     if (noidSlots.some((s) => locked.has(s))) {
       throw new Error('This would reuse NOID from a payment that hasn’t confirmed yet. Try again in a minute.');
     }
     const utxos = c.utxos ? await c.utxos() : (await c.api.utxos(c.address)).utxos;
     try {
-      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, recordSlots);
+      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, { slots: recordSlots, scope });
     } catch (e) {
       if (!(e instanceof RefusedButSpent)) throw e;
       throw new RefusedButSpent(
         e.missing,
         e.missing
-          ? 'Your last transaction was reported as refused, but the NOID it used is no longer in your balance. It may have gone through. Check Activity before trying again.'
+          ? 'Your last transaction was reported as refused, but what it used has changed since. It may have gone through. Check Activity before trying again.'
           : 'Your last transaction was refused a short while ago. To be safe, the next one must reuse the same NOID, and the one your server prepared doesn’t. Try again in a few minutes, or in a few hours at most.',
       );
     }
@@ -156,6 +157,8 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
       fee: b.networkFee,
       walletFee: b.walletFee,
       inputSlots: noidSlots,
+      recordSlots,
+      ...(scope ? { refusalScope: scope } : {}),
       inputIds: built.noidInputs.map((i) => i.creationId),
       outputSlots: built.outputSlots,
       createdAt: Date.now(),
@@ -173,7 +176,7 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
         throw new SubmitUnknown(built.txid);
       }
       await c.discard(built.txid);
-      noteRefused(c.address, noidSlots, b.parentHeight, recordSlots);
+      noteRefused(c.address, noidSlots, b.parentHeight, { records: recordSlots, scope });
       lastError = e;
       if (!e.retryable) throw e;
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));

@@ -243,9 +243,9 @@ test("publish intake: only transactions the node has, only items they create, no
   assert.equal(unseen.publisher.status(TXID), null);
 
   const s = setup({ tip: 100, txHeight: null, creates: [{ kind: "collection", metadata_hash: real.metadataHash }] });
-  // Someone else's details for this transaction: refused, before and after the real item.
+  // Someone else's details for this transaction: refused, and no job is opened.
   assert.equal(await s.publisher.enqueue(junk), "unbound");
-  assert.equal(s.publisher.status(TXID)?.items.length ?? 0, 0);
+  assert.equal(s.publisher.status(TXID), null);
   assert.equal(await s.publisher.enqueue(real), "queued");
   assert.equal(await s.publisher.enqueue(junk), "unbound");
   assert.deepEqual(s.publisher.status(TXID)?.items.map((i) => (i as { metadataHash: string }).metadataHash), [real.metadataHash]);
@@ -296,4 +296,44 @@ test("publish intake: a receipt tool that exits early doesn't crash the server",
   assert.equal(p.enabled, true);
   const big = { ...checkItem(item("collection", "C", null)), intentHex: INTENT + "00".repeat(600_000) };
   assert.equal(await p.enqueue(big), "unavailable");
+});
+
+test("publishing waits for every item the transaction creates before closing the job", async () => {
+  const a = checkItem(item("nft", "A", png(8, 8)));
+  const b = checkItem(item("nft", "B", png(8, 8)));
+  const s = setup({ tip: 105, txHeight: 100 });
+  s.setBound([
+    { kind: "nft", metadata_hash: a.metadataHash },
+    { kind: "nft", metadata_hash: b.metadataHash },
+  ]);
+  await s.publisher.enqueue(a);
+  await s.publisher.step();
+  assert.equal(s.posted.length, 1);
+  assert.equal(s.publisher.status(TXID)?.state, "publishing"); // B not handed over yet
+  assert.equal(await s.publisher.enqueue(b), "queued");
+  await s.publisher.step();
+  assert.equal(s.posted.length, 2);
+  assert.equal(s.publisher.status(TXID)?.state, "done");
+
+  // An item that never arrives: closed after the late-item window.
+  const t = setup({ tip: 105, txHeight: 100 });
+  t.setBound([
+    { kind: "nft", metadata_hash: a.metadataHash },
+    { kind: "nft", metadata_hash: b.metadataHash },
+  ]);
+  await t.publisher.enqueue(a);
+  await t.publisher.step();
+  t.state.now += 46 * 60 * 1000;
+  await t.publisher.step();
+  assert.equal(t.publisher.status(TXID)?.state, "done");
+});
+
+test("the first queue layout is rebuilt", () => {
+  const db = openDb(join(mkdtempSync(join(tmpdir(), "noid-")), "t.sqlite"));
+  db.exec("CREATE TABLE publish_jobs (txid TEXT PRIMARY KEY, created_at INTEGER, state TEXT, updated_at INTEGER); CREATE TABLE publish_intents (txid TEXT, intent_hex TEXT);");
+  const p = new Publisher(db, { mediaOrigin: "https://media.example/", buildReceipt: async () => ({}) });
+  const cols = (db.prepare("PRAGMA table_info(publish_jobs)").all() as { name: string }[]).map((c) => c.name);
+  assert.ok(cols.includes("bound") && cols.includes("intent_hex"));
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'publish_intents'").get() as { n: number }).n, 0);
+  void p;
 });

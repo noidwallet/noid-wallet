@@ -43,6 +43,12 @@ export interface Refusal {
    * spending it can ever confirm.
    */
   records?: number[];
+  /**
+   * For a refusal that spent records only (a burn whose payout covers the
+   * fees): which action it was ("burn:<token id>"). Only the same action is
+   * checked against it.
+   */
+  scope?: string;
   at: number;
   /** Chain height the refused transaction was built at. */
   height?: number;
@@ -78,9 +84,17 @@ export function refusalLive(r: Refusal, now: number, height?: number): boolean {
   return height < (Math.floor(r.height / EPOCH_BLOCKS) + 2) * EPOCH_BLOCKS;
 }
 
-export function noteRefused(address: string, slots: number[], height?: number, records: number[] = []) {
-  if (!slots.length && !records.length) return;
-  refused.push({ address, slots, at: Date.now(), ...(height !== undefined ? { height } : {}), ...(records.length ? { records } : {}) });
+export function noteRefused(address: string, slots: number[], height?: number, extra: { records?: number[]; scope?: string } = {}) {
+  const records = extra.records ?? [];
+  if (!slots.length && !(records.length && extra.scope)) return;
+  refused.push({
+    address,
+    slots,
+    at: Date.now(),
+    ...(height !== undefined ? { height } : {}),
+    ...(records.length ? { records } : {}),
+    ...(extra.scope ? { scope: extra.scope } : {}),
+  });
   persist();
 }
 
@@ -130,8 +144,8 @@ export function checkRefusals(
   inputSlots: number[],
   now = Date.now(),
   height?: number,
-  /** Records the new transaction spends (token, NFT and collection actions). */
-  recordSlots?: number[],
+  /** Records the new transaction spends (token, NFT and collection actions), and which action it is. */
+  records?: { slots: number[]; scope?: string },
 ) {
   const before = refused.length;
   refused = refused.filter((r) => refusalLive(r, now, height));
@@ -139,11 +153,18 @@ export function checkRefusals(
   const listed = new Set(utxos.map((u) => u.slotIndex));
   for (const r of refused) {
     if (r.address !== address) continue;
-    const records = r.records ?? [];
-    // A refusal that spent only records can't be repeated by a plain payment.
-    if (!r.slots.length && !recordSlots) continue;
+    const refusedRecords = r.records ?? [];
+    const newRecords = records?.slots ?? [];
+    if (!r.slots.length) {
+      // Spent records only: only the same action can repeat it. Its records
+      // (the token's single reserve record) change when it confirms, so a new
+      // plan that can't reuse them means it may have gone through.
+      if (!r.scope || r.scope !== records?.scope) continue;
+      if (!refusedRecords.some((s) => newRecords.includes(s))) throw new RefusedButSpent(true);
+      continue;
+    }
     if (r.slots.some((s) => !listed.has(s))) throw new RefusedButSpent(true);
-    const shares = r.slots.some((s) => inputSlots.includes(s)) || records.some((s) => (recordSlots ?? []).includes(s));
+    const shares = r.slots.some((s) => inputSlots.includes(s)) || refusedRecords.some((s) => newRecords.includes(s));
     if (!shares) throw new RefusedButSpent(false);
   }
 }
@@ -482,7 +503,7 @@ export async function reconcileOne(api: Api, p: PendingTx, walletAddress?: strin
     return { ...p, state: 'submitted' };
   } catch (e) {
     if (e instanceof ApiError && !e.ambiguous && DEAD.has(e.code)) {
-      if (walletAddress && p.kind !== 'claim') noteRefused(walletAddress, p.inputSlots, p.builtAtHeight);
+      if (walletAddress && p.kind !== 'claim') noteRefused(walletAddress, p.inputSlots, p.builtAtHeight, { records: p.recordSlots, scope: p.refusalScope });
       return null;
     }
     return p;
