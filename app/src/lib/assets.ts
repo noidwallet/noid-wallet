@@ -11,7 +11,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react';
 import { ApiError, type Api } from './api';
 import type { ItemLookup } from './receivedItems';
 import { looksLikeNoid, sellWorth } from './tokenMath';
-import { core, CoreError, type AssetManifest, type CheckedAssets, type CheckedNft, type CheckedToken, type MediaKind, type TokenInfo } from './core';
+import { core, CoreError, type AssetManifest, type CheckedAssets, type CheckedCollection, type CheckedNft, type CheckedToken, type MediaKind, type TokenInfo } from './core';
 
 export interface Token extends CheckedToken {
   info: TokenInfo | null;
@@ -27,11 +27,17 @@ export interface Nft extends CheckedNft {
   manifest: AssetManifest | null;
 }
 
+export interface Collection extends CheckedCollection {
+  manifest: AssetManifest | null;
+}
+
 export interface Assets {
   address: string;
   height: number;
   tokens: Token[];
   nfts: Nft[];
+  /** Collections this address created. */
+  myCollections: Collection[];
   collections: number;
   other: number;
   complete: boolean;
@@ -147,11 +153,16 @@ async function load(api: Api, address: string): Promise<Assets> {
     return { ...t, info, manifest };
   });
   const nfts = await mapLimit(checked.nfts, 4, async (n): Promise<Nft> => ({ ...n, manifest: await manifestFor(api, n.metadata, 'nft') }));
+  const myCollections = await mapLimit(checked.myCollections ?? [], 4, async (c): Promise<Collection> => ({
+    ...c,
+    manifest: await manifestFor(api, c.metadata, 'collection'),
+  }));
   return {
     address,
     height: checked.height,
     tokens,
     nfts,
+    myCollections,
     collections: checked.collections,
     other: checked.other,
     complete: page.complete,
@@ -324,4 +335,8 @@ export function tokenName(t: Token): string {
 
 export function nftName(n: Nft): string {
   return n.manifest?.name ?? `NFT #${n.serial}`;
+}
+
+export function collectionName(c: Pick<Collection, 'manifest'>): string {
+  return c.manifest?.name ?? 'Unnamed collection';
 }

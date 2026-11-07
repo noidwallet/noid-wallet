@@ -110,6 +110,9 @@ function Routes() {
             <Stack.Screen name="assets" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="token/[id]" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="nft/[id]" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="collection-new" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="nft-mint" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="token-burn" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="gifts" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="gift-new" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="gift/[index]" options={{ animation: 'slide_from_right' }} />

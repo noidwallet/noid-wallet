@@ -321,7 +321,7 @@ test("headers: pages raw headers for the phone's chain check, caches only final 
   await app.close();
 });
 
-test("native prepare: only plain transfers, strict fields, planner errors mapped", async () => {
+test("native prepare: supported actions only, strict fields, planner errors mapped", async () => {
   const dir = mkdtempSync(join(tmpdir(), "noid-"));
   const db = openDb(join(dir, "t.sqlite"));
   const B = "o1s32s5m9ughjv2ktvxm8m7y0gmu0swys5t0ufkdnyhv02nudc23cqg7y34s";
@@ -358,11 +358,35 @@ test("native prepare: only plain transfers, strict fields, planner errors mapped
   assert.equal(nft.statusCode, 200);
   assert.deepEqual(seen.find((c) => c.method === "prepareNativeIntent")?.params, [A, { action: "transfer_nft", collection_id: ASSET, serial: "0", recipient: B }]);
 
+  // Collections, mints and burns: exact planner field sets.
+  const H1 = "ab".repeat(32);
+  const H2 = "cd".repeat(32);
+  const planned = async (payload: object) => {
+    seen.length = 0;
+    const r = await post(payload);
+    assert.equal(r.statusCode, 200, JSON.stringify(payload));
+    return seen.find((c) => c.method === "prepareNativeIntent")?.params;
+  };
+  assert.deepEqual(await planned({ owner: A, action: "create_collection", maximumItems: "010", metadataHash: H1 }), [A, { action: "create_collection", maximum_items: "10", metadata_hash: H1 }]);
+  assert.deepEqual(await planned({ owner: A, action: "mint_nfts", collectionId: ASSET, metadataHashes: [H1] }), [A, { action: "mint_nft", collection_id: ASSET, metadata_hash: H1 }]);
+  assert.deepEqual(await planned({ owner: A, action: "mint_nfts", collectionId: ASSET, metadataHashes: [H1, H2] }), [A, { action: "mint_nfts", collection_id: ASSET, metadata_hashes: [H1, H2] }]);
+  assert.deepEqual(await planned({ owner: A, action: "burn_token", assetId: ASSET, units: "5" }), [A, { action: "burn_token", asset_id: ASSET, units: "5" }]);
+
   // Anything else is refused before the node is asked.
   seen.length = 0;
   const bad = [
     { owner: A, action: "trade", assetId: ASSET, units: "1", recipient: B },
-    { owner: A, action: "burn_token", assetId: ASSET, units: "1" },
+    { owner: A, action: "create_token", wholeTokens: "100000", metadataHash: H1 },
+    { owner: A, action: "list_nft", collectionId: ASSET, serial: "1" },
+    { owner: A, action: "mint_nft", collectionId: ASSET, metadataHash: H1 },
+    { owner: A, action: "burn_token", assetId: ASSET, units: "0" },
+    { owner: A, action: "create_collection", maximumItems: "0", metadataHash: H1 },
+    { owner: A, action: "create_collection", maximumItems: "1000000001", metadataHash: H1 },
+    { owner: A, action: "create_collection", maximumItems: "5", metadataHash: H1.toUpperCase() },
+    { owner: A, action: "mint_nfts", collectionId: ASSET, metadataHashes: [] },
+    { owner: A, action: "mint_nfts", collectionId: ASSET, metadataHashes: H1 },
+    { owner: A, action: "mint_nfts", collectionId: ASSET, metadataHashes: Array(21).fill(H1) },
+    { owner: A, action: "mint_nfts", collectionId: ASSET, metadataHashes: [H1, "zz"] },
     { owner: A, action: "transfer_token", assetId: ASSET, units: "0", recipient: B },
     { owner: A, action: "transfer_token", assetId: ASSET, units: "18446744073709551616", recipient: B },
     { owner: A, action: "transfer_token", assetId: ASSET, units: "1.5", recipient: B },

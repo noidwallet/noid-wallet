@@ -48,6 +48,14 @@ export function walletFeeLabel(amount: number, fee: number, rule: FeeRule = WALL
  */
 export const NATIVE_WALLET_FEE = 5_000;
 
+/**
+ * NFT collections, minting and token burns (NOID 1.3): flat fees, paid as one
+ * output inside the same transaction. Must match core/src/native_actions.rs.
+ */
+export const COLLECTION_WALLET_FEE = 50_000; // 0.05 NOID
+export const MINT_WALLET_FEE_PER_NFT = 10_000; // 0.01 NOID per NFT
+export const BURN_WALLET_FEE = 5_000; // 0.005 NOID
+
 /** "0.25%, at least 0.005 NOID, at most 0.5 NOID", for help text. */
 export const WALLET_FEE_TEXT = '0.25% of the amount (at least 0.005 NOID, at most 0.5 NOID)';
 

@@ -332,6 +332,65 @@ fn dispatch(method: &str, json: &str) -> Result<Value, Error> {
             Ok(serde_json::to_value(crate::native_send::build_native_send(&secret, a.key_index, &a.request)?).unwrap())
         }
 
+        // Name, description, website and picture of a new collection or NFT.
+        "prepareAssetMedia" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                kind: crate::assets::MediaKind,
+                name: String,
+                #[serde(default)]
+                description: String,
+                #[serde(default)]
+                website: Option<String>,
+                #[serde(default)]
+                image_path: Option<String>,
+                #[serde(default)]
+                png_out: Option<String>,
+            }
+            let a: A = args(json)?;
+            let media = crate::media::prepare_media(
+                a.kind,
+                &a.name,
+                &a.description,
+                a.website.as_deref(),
+                a.image_path.as_deref().map(std::path::Path::new),
+                a.png_out.as_deref().map(std::path::Path::new),
+            )?;
+            Ok(serde_json::to_value(media).unwrap())
+        }
+
+        // NFT collections, minting and token burns (native_actions.rs).
+        "checkNativeAction" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                owner: String,
+                request: crate::native_actions::NativeActionRequest,
+                #[serde(default)]
+                pending_output_slots: Vec<u32>,
+            }
+            let mut a: A = args(json)?;
+            a.request.slot_hints.retain(|s| !a.pending_output_slots.contains(s));
+            Ok(serde_json::to_value(crate::native_actions::check_native_action(&a.owner, &a.request)?).unwrap())
+        }
+
+        "buildNativeAction" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                secret_hex: Zeroizing<String>,
+                key_index: u32,
+                request: crate::native_actions::NativeActionRequest,
+                #[serde(default)]
+                pending_output_slots: Vec<u32>,
+            }
+            let mut a: A = args(json)?;
+            a.request.slot_hints.retain(|s| !a.pending_output_slots.contains(s));
+            let secret = MasterSecret::from_hex(&a.secret_hex)?;
+            Ok(serde_json::to_value(crate::native_actions::build_native_action(&secret, a.key_index, &a.request)?).unwrap())
+        }
+
         "checkAssets" => {
             #[derive(Deserialize)]
             struct A {

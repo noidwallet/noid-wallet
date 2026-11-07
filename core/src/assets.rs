@@ -155,6 +155,7 @@ pub fn check_holdings(owner: &str, page: &HoldingsPage) -> Result<Value, Error> 
     let mut tokens: BTreeMap<[u8; 32], TokenSum> = BTreeMap::new();
     let mut nfts: BTreeMap<([u8; 32], u64), Value> = BTreeMap::new();
     let mut collections = BTreeSet::new();
+    let mut my_collections: Vec<Value> = Vec::new();
     let mut other = 0usize;
     for item in &page.holdings {
         if !slots.insert(item.slot_index) {
@@ -222,6 +223,16 @@ pub fn check_holdings(owner: &str, page: &HoldingsPage) -> Result<Value, Error> 
                 if !collections.insert(c.collection.0) {
                     return Err(bad("The server sent the same NFT collection twice."));
                 }
+                // Collections this address created: it can mint into them.
+                if c.creator.to_bech32() == owner {
+                    my_collections.push(json!({
+                        "collection": hex::encode(c.collection.0),
+                        "maximumItems": c.maximum_items.to_string(),
+                        "issuedItems": c.issued_items.to_string(),
+                        "metadata": hex::encode(c.metadata),
+                        "reserved": item.reserved,
+                    }));
+                }
             }
             // Trade requests, pool positions and other records: not shown yet.
             _ => other += 1,
@@ -249,6 +260,7 @@ pub fn check_holdings(owner: &str, page: &HoldingsPage) -> Result<Value, Error> 
         "tokens": tokens,
         "nfts": nfts.into_values().collect::<Vec<_>>(),
         "collections": collections.len(),
+        "myCollections": my_collections,
         "other": other,
     }))
 }
@@ -613,6 +625,24 @@ mod tests {
         assert_eq!(out["nfts"][0]["serial"], "4");
         assert_eq!(out["nfts"][0]["metadata"], "07".repeat(32));
         assert_eq!(out["decimals"], 6);
+    }
+
+    #[test]
+    fn collections_this_address_created_are_listed_for_minting() {
+        let anchor = noid_tx::native_assets::GenesisAnchor {
+            chain: [5; 32],
+            owner: owner(),
+            input: noid_tx::TxInput { slot_index: 1, amount: 1_000, creation_id: 42 },
+        };
+        let mut c = noid_tx::native_assets::NftCollection::from_genesis(&anchor, 50, [8; 32]).unwrap();
+        c.issued_items = 3;
+        let out = check_holdings(&owner().to_bech32(), &page(vec![holding(NativeOpening::NftCollection(c), None, 20, 5)])).unwrap();
+        assert_eq!(out["collections"], 1);
+        let mine = out["myCollections"].as_array().unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0]["collection"], hex::encode(c.collection.0));
+        assert_eq!((mine[0]["maximumItems"].as_str(), mine[0]["issuedItems"].as_str()), (Some("50"), Some("3")));
+        assert_eq!(mine[0]["metadata"], "08".repeat(32));
     }
 
     #[test]

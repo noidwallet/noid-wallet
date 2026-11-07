@@ -10,7 +10,8 @@ import { emitRelock } from '@/lib/lockEvents';
 import { disablePush, ensurePushChannel, onPushTokenChange } from '@/lib/push';
 import { noteRefused, reconcileOne, setRefusalStore, settleConfirmed } from '@/lib/send';
 import { syncChain } from '@/lib/chain';
-import { clearSentItems, rememberSentItem } from '@/lib/sentItems';
+import { actionLabel, clearSentItems, rememberSentItem } from '@/lib/sentItems';
+import { clearPublishQueue, publishQueue } from '@/lib/publishStore';
 import { perNoid } from '@/lib/currencies';
 import { judgePrice, type GuardState } from '@/lib/priceGuard';
 import {
@@ -287,6 +288,8 @@ export function WalletProvider({ children }: { children: ReactNode }) {
           return prev.some((x) => x.txid === p.txid) ? prev.map((x) => (x.txid === p.txid ? next : x)) : [...prev, next];
         });
       }
+      // Collection and NFT details the server doesn't have yet (lib/publishQueue).
+      if (st.features?.publish) void publishQueue.flush(api).catch(() => {});
       setError(null);
     } catch (e) {
       setError((e as Error).message);
@@ -409,6 +412,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         if (meta && settings.pushToken) await disablePush(api, meta.address, settings.pushToken);
         await storage.wipe();
         clearSentItems();
+        clearPublishQueue();
         assets.clear();
         setContacts([]);
         setRecipients([]);
@@ -478,6 +482,8 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         // What a token or NFT send carried, for Activity: saved with the record,
         // so it survives the app closing mid-send or a background re-send.
         if ((p.kind === 'token' || p.kind === 'nft') && p.item) rememberSentItem(p.txid, p.item);
+        // Collections, mints and burns: the whole label ("Created collection ...").
+        if ((p.kind === 'collection' || p.kind === 'mint' || p.kind === 'burn') && p.item) rememberSentItem(p.txid, actionLabel(p.kind, p.item), { whole: true });
         if ((p.kind === 'send' || p.kind === 'token' || p.kind === 'nft') && p.to && p.state === 'submitted') {
           const to = p.to;
           setRecipients((prev) => {

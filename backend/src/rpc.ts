@@ -29,8 +29,13 @@ const ALLOWED = new Set([
   // Token and NFT transfers: the stateless planner for an address the phone
   // names. It reads State and the mempool only; it never uses the node's own
   // wallet or keys, and it signs nothing (docs/reference/client-native-rpc.md).
-  // Only plain transfers are ever requested (native.ts builds the request).
+  // Only the actions native.ts builds are ever requested.
   "prepareNativeIntent",
+  // Publishing collection and NFT details (publish.ts): the retained block
+  // body to build the receipt from, and the node's own receipt check.
+  // Both read only.
+  "getBlock",
+  "verifyReceipt",
 ] as const);
 
 export type RpcMethod = typeof ALLOWED extends Set<infer T> ? T : never;

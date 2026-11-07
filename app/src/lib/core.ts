@@ -108,6 +108,15 @@ export interface CheckedNft {
   reserved: boolean;
 }
 
+export interface CheckedCollection {
+  collection: string;
+  maximumItems: string;
+  issuedItems: string;
+  metadata: string;
+  /** In a pending transaction (a mint on its way). */
+  reserved: boolean;
+}
+
 export interface CheckedAssets {
   owner: string;
   height: number;
@@ -116,8 +125,10 @@ export interface CheckedAssets {
   decimals: number;
   tokens: CheckedToken[];
   nfts: CheckedNft[];
-  /** Collections this address created (managed in the official wallet). */
+  /** NFT collection records at this address. */
   collections: number;
+  /** Collections this address created (it can mint into them). Older cores: absent. */
+  myCollections?: CheckedCollection[];
   /** Trade requests, pool positions and other records not shown yet. */
   other: number;
 }
@@ -226,6 +237,59 @@ export interface BuiltNativeSend {
   proveMs: number;
 }
 
+/** NFT collections, minting and token burns (core/src/native_actions.rs Action). */
+export type NativeAction =
+  | { kind: 'createCollection'; maximumItems: string; metadataHash: string }
+  | { kind: 'mintNfts'; collectionId: string; metadataHashes: string[] }
+  | { kind: 'burnToken'; assetId: string; units: string };
+
+export interface NativeActionRequest {
+  plan: unknown;
+  action: NativeAction;
+  slotHints: number[];
+  relayFloor: number;
+}
+
+/** Every figure computed on the phone from the decoded plan. */
+export interface NativeActionReview {
+  kind: 'create_collection' | 'mint_nfts' | 'burn_token';
+  collectionId: string | null;
+  maximumItems: string | null;
+  firstSerial: string | null;
+  lastSerial: string | null;
+  metadataHashes: string[];
+  assetId: string | null;
+  units: string | null;
+  /** NOID backing a burn pays back (μNOID). */
+  redemption: number;
+  networkFee: number;
+  walletFee: number;
+  /** Network fee plus wallet fee. */
+  noidDebit: number;
+  inputCount: number;
+  outputCount: number;
+  parentHeight: number;
+  parentId: string;
+  txid: string;
+}
+
+export interface BuiltNativeAction {
+  review: NativeActionReview;
+  intentHex: string;
+  txid: string;
+  noidInputs: { slotIndex: number; creationId: string }[];
+  recordInputSlots: number[];
+  outputSlots: number[];
+  proveMs: number;
+}
+
+/** A new collection's or NFT's public details (core/src/media.rs). */
+export interface PreparedMedia {
+  metadataHash: string;
+  manifestHex: string;
+  image: { hash: string; media_type: string; width: number; height: number; bytes: number } | null;
+}
+
 export const core = {
   version: () => call<{ core: string; parano1dRev: string; photoKey: string }>('version'),
   generateSecret: () => call<NewKey>('generateSecret'),
@@ -268,6 +332,15 @@ export const core = {
   /** Check again, add the wallet fee, prove and encode. */
   buildNativeSend: (secretHex: string, keyIndex: number, request: NativeSendRequest, pendingOutputSlots: number[]) =>
     call<BuiltNativeSend>('buildNativeSend', { secretHex, keyIndex, request, pendingOutputSlots }),
+  /** Check the server's plan for a collection, mint or burn (no secret). */
+  checkNativeAction: (owner: string, request: NativeActionRequest, pendingOutputSlots: number[]) =>
+    call<NativeActionReview>('checkNativeAction', { owner, request, pendingOutputSlots }),
+  /** Check again, add the wallet fee, prove and encode. */
+  buildNativeAction: (secretHex: string, keyIndex: number, request: NativeActionRequest, pendingOutputSlots: number[]) =>
+    call<BuiltNativeAction>('buildNativeAction', { secretHex, keyIndex, request, pendingOutputSlots }),
+  /** Build a collection's or NFT's details; with a picture, writes the prepared PNG to `pngOut`. */
+  prepareAssetMedia: (a: { kind: 'collection' | 'nft'; name: string; description: string; website: string | null; imagePath: string | null; pngOut: string | null }) =>
+    call<PreparedMedia>('prepareAssetMedia', a),
   /** Decode and check the server's token/NFT records for `owner`. */
   checkAssets: (owner: string, page: AssetsPage) => call<CheckedAssets>('checkAssets', { owner, page }),
   checkToken: (assetId: string, market: AssetMarket, units?: string) => call<TokenInfo>('checkToken', { assetId, market, units }),

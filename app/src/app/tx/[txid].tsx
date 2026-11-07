@@ -9,7 +9,7 @@ import { Avatar, Banner, Card, IconButton, KeyValue, Pill, Screen, Skeleton, toa
 import { formatNoid } from '@/lib/amount';
 import type { TxStatus } from '@/lib/api';
 import { blockChecked, useChain } from '@/lib/chain';
-import { sentItem } from '@/lib/sentItems';
+import { actionLabel, sentLabel } from '@/lib/sentItems';
 import { itemLookup, useAssets } from '@/lib/assets';
 import { isArrival, receivedLabel } from '@/lib/receivedItems';
 import { useCopied } from '@/lib/clip';
@@ -59,12 +59,16 @@ export default function TxDetail() {
   const walletPart = item ? (item.direction === 'sent' ? (item.walletFee ?? 0) : 0) : pend && pend.kind !== 'claim' ? (pend.walletFee ?? 0) : 0;
   const amount = base === null ? null : base + feePart + walletPart;
   const fiatValue = amount !== null ? fiatOf(amount) : null;
-  const sentThing = item?.direction === 'contract' ? sentItem(item.txid) : null;
-  const label = arrival && item ? receivedLabel(item, lookup, { hidden: !!settings.hideBalance }) : sentThing ? `Sent ${sentThing}` : item ? TX_LABEL[item.direction] : pend
+  const sentThing = item?.direction === 'contract' ? sentLabel(item.txid) : null;
+  const label = arrival && item ? receivedLabel(item, lookup, { hidden: !!settings.hideBalance }) : sentThing ? sentThing : item ? TX_LABEL[item.direction] : pend
       ? pend.kind === 'claim'
         ? 'Gift claim'
         : pend.kind === 'gift'
           ? 'Gift card'
+          : (pend.kind === 'collection' || pend.kind === 'mint' || pend.kind === 'burn') && pend.item
+            ? pend.confirmedAt
+              ? actionLabel(pend.kind, pend.item)
+              : `${pend.kind === 'collection' ? 'Creating collection' : pend.kind === 'mint' ? 'Minting' : 'Burning'} ${pend.item}`
           : pend.kind === 'token' || pend.kind === 'nft'
             ? pend.confirmedAt
               ? `${pend.kind === 'nft' ? 'NFT' : 'Token'} sent`

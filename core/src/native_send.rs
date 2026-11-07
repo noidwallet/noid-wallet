@@ -28,7 +28,7 @@ use noid_gkr::wallet_authorization::{prove_native_asset_authorization, verify_na
 use noid_gkr::OwnerAuthWitness;
 use noid_poseidon2b::primitives::{derive_address, Address};
 use noid_tx::native_assets::transition::NativeOperation;
-use noid_tx::native_assets::wire::{NativeIntent, NATIVE_PAGE_BIT};
+use noid_tx::native_assets::wire::{NativeIntent, NativeSpendFacts, NATIVE_PAGE_BIT};
 use noid_tx::native_assets::NativeOpening;
 use noid_tx::{
     output_bitmap_bit, OwnerAuthorizationVersion, TxBody, TxInput, TxOutput, TxPage, MAX_PAGED_SPEND_PAGES,
@@ -135,16 +135,16 @@ pub struct NoidInput {
     pub creation_id: String,
 }
 
-fn bad(message: &str) -> Error {
-    Error::coded("plan_refused", format!("The server's transfer was refused: {message}. Nothing was signed."))
+pub(crate) fn bad(message: &str) -> Error {
+    Error::coded("plan_refused", format!("The server's plan was refused: {message}. Nothing was signed."))
 }
 
-fn hex32(s: &str, what: &str) -> Result<[u8; 32], Error> {
+pub(crate) fn hex32(s: &str, what: &str) -> Result<[u8; 32], Error> {
     let v = hex::decode(s).map_err(|_| bad(what))?;
     v.try_into().map_err(|_| bad(what))
 }
 
-fn parse_u64(s: &str, what: &str) -> Result<u64, Error> {
+pub(crate) fn parse_u64(s: &str, what: &str) -> Result<u64, Error> {
     if s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::msg(format!("{what} must be a whole number.")));
     }
@@ -159,11 +159,20 @@ struct Prepared {
     review: NativeSendReview,
 }
 
-fn prepare(owner: Address, req: &NativeSendRequest) -> Result<Prepared, Error> {
-    let plan = &req.plan;
-    // The plan's frame.
+/// A plan decoded and checked by the official code, for this phone's address.
+pub(crate) struct Decoded {
+    pub intent: NativeIntent,
+    pub facts: NativeSpendFacts,
+    pub chain: [u8; 32],
+    pub height: u64,
+    pub parent: Header,
+}
+
+/// The plan's frame (owner, network, parent, proof version, anchor), then the
+/// intent itself through the official `NativeIntent::checked`.
+pub(crate) fn decode_plan(owner: Address, plan: &NativePlan) -> Result<Decoded, Error> {
     if plan.schema_version != 1 || plan.intent_kind != "operation" {
-        return Err(bad("not a plain transfer"));
+        return Err(bad("not a plain operation"));
     }
     if parse_address(&plan.owner).map_err(|_| bad("owner"))? != owner {
         return Err(bad("it is for another address"));
@@ -181,10 +190,8 @@ fn prepare(owner: Address, req: &NativeSendRequest) -> Result<Prepared, Error> {
         return Err(bad("proof version"));
     }
     let anchor = hex32(&plan.epoch_anchor, "anchor")?;
-
-    // The intent itself, decoded and checked by the official code.
     let bytes = hex::decode(&plan.unsigned_intent_hex).map_err(|_| bad("encoding"))?;
-    let mut intent = NativeIntent::from_bytes(&bytes).map_err(|e| bad(&format!("{e}")))?;
+    let intent = NativeIntent::from_bytes(&bytes).map_err(|e| bad(&format!("{e}")))?;
     if !intent.authorization_bytes.is_empty() || !intent.dependencies.is_empty() {
         return Err(bad("unexpected attachments"));
     }
@@ -192,6 +199,14 @@ fn prepare(owner: Address, req: &NativeSendRequest) -> Result<Prepared, Error> {
     if facts.pages.authority != owner || facts.pages.chain != chain || facts.pages.epoch_anchor != anchor {
         return Err(bad("signer, network or anchor"));
     }
+    if facts.inputs.len() > crate::tx::MAX_SEND_INPUTS {
+        return Err(bad("too many inputs"));
+    }
+    Ok(Decoded { intent, facts, chain, height, parent })
+}
+
+fn prepare(owner: Address, req: &NativeSendRequest) -> Result<Prepared, Error> {
+    let Decoded { mut intent, facts, chain, height, parent } = decode_plan(owner, &req.plan)?;
 
     // What the user asked for.
     let (recipient, wanted_asset, wanted_units, wanted_nft) = match &req.transfer {
@@ -217,9 +232,6 @@ fn prepare(owner: Address, req: &NativeSendRequest) -> Result<Prepared, Error> {
     }
 
     // Inputs: this address's NOID, and only the token or NFT being sent.
-    if facts.inputs.len() > crate::tx::MAX_SEND_INPUTS {
-        return Err(bad("too many inputs"));
-    }
     let mut spent_nft = false;
     for claim in &facts.inputs {
         match &claim.opening {
@@ -276,76 +288,8 @@ fn prepare(owner: Address, req: &NativeSendRequest) -> Result<Prepared, Error> {
         return Err(bad("the NFT doesn't reach the recipient"));
     }
 
-    // The planner's network fee, within the same bounds as a payment's.
-    let n_in = facts.inputs.len() as u64;
-    let n_out = facts.outputs.len() as u64;
-    let old_fee = facts.pages.fee;
-    let asc = parent.active_slot_count;
-    let ls = parent.log_slots;
-    let lowest = fee_breakdown(n_in, n_out, 0, 32).required_total;
-    if old_fee < lowest || old_fee > max_network_fee(n_in, n_out + 1) {
-        return Err(bad("the network fee is outside what the network can require"));
-    }
-
-    // One more output: the wallet fee. The network fee grows by what one
-    // output adds, and never below the new minimum or the relay floor.
-    let required_now = fee_breakdown(n_in, n_out, asc, ls).required_total;
-    let required_next = fee_breakdown(n_in, n_out + 1, asc, ls).required_total;
-    let floor = req.relay_floor.min(crate::tx::RELAY_FLOOR_CEILING);
-    let new_fee = old_fee
-        .checked_add(required_next.saturating_sub(required_now))
-        .ok_or_else(|| bad("fee"))?
-        .max(required_next)
-        .max(floor);
-    if new_fee > max_network_fee(n_in, n_out + 1) {
-        return Err(bad("the network fee is outside what the network can require"));
-    }
-    let cost = new_fee - old_fee + NATIVE_WALLET_FEE;
-    // Take it from the largest NOID change output; at least 1 μNOID stays.
-    let Some(&change_index) = change.iter().max_by_key(|&&i| facts.outputs[i].output.amount) else {
-        return Err(Error::coded("no_change", "This transfer has no NOID change to pay the fee from. Receive a little more NOID and try again."));
-    };
-    if facts.outputs[change_index].output.amount <= cost {
-        return Err(Error::coded("no_change", "Not enough NOID for the fees. Receive a little more NOID and try again."));
-    }
-    let used: BTreeSet<u32> = facts
-        .inputs
-        .iter()
-        .map(|c| c.input.slot_index)
-        .chain(facts.outputs.iter().map(|c| c.output.slot_index))
-        .collect();
-    let Some(slot) = req.slot_hints.iter().copied().find(|s| !used.contains(s)) else {
-        return Err(Error::coded("no_slots", "The network did not return a free output slot. Try again."));
-    };
-    let fee_to = parse_address(WALLET_FEE_ADDRESS)?;
-
-    // Edit the pages: lower the change, raise the fee, append the output.
-    let mut seen = 0usize;
-    'outer: for page in intent.pages.iter_mut().skip(1) {
-        for i in 0..TX_OUTPUTS {
-            if page.body.output_is_live(i) {
-                if seen == change_index {
-                    page.body.outputs[i].amount -= cost;
-                    break 'outer;
-                }
-                seen += 1;
-            }
-        }
-    }
-    intent.pages[0].body.fee = new_fee;
-    append_plain_output(&mut intent, TxOutput { slot_index: slot, amount: NATIVE_WALLET_FEE, owner: fee_to })?;
-    intent.output_openings.push(None);
-
-    // The official check again, on exactly what will be signed.
-    let after = intent.checked(chain, height).map_err(|e| bad(&format!("after adding the fee: {e}")))?;
-    let fee_outputs = after
-        .outputs
-        .iter()
-        .filter(|c| c.opening.is_none() && c.output.owner == fee_to && c.output.amount == NATIVE_WALLET_FEE)
-        .count();
-    if after.pages.fee != new_fee || after.outputs.len() as u64 != n_out + 1 || fee_outputs != 1 {
-        return Err(bad("the fee could not be added"));
-    }
+    let after = add_wallet_fee(&mut intent, &facts, &parent, chain, height, &change, NATIVE_WALLET_FEE, &req.slot_hints, req.relay_floor)?;
+    let new_fee = after.pages.fee;
 
     let (kind, asset_id, units, collection_id, serial) = match &req.transfer {
         Transfer::Token { asset_id, .. } => ("token", Some(asset_id.clone()), Some(wanted_units.to_string()), None, None),
@@ -372,10 +316,138 @@ fn prepare(owner: Address, req: &NativeSendRequest) -> Result<Prepared, Error> {
     Ok(Prepared { intent, chain, height, review })
 }
 
+/// Add the NOID wallet fee as one more plain output, paid with the extra
+/// network fee from the largest NOID change output (`change` indexes plain
+/// outputs back to this address). The network fee grows by what one output
+/// adds, never below the new minimum or the relay floor. The official check
+/// runs again on exactly what will be signed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_wallet_fee(
+    intent: &mut NativeIntent,
+    facts: &NativeSpendFacts,
+    parent: &Header,
+    chain: [u8; 32],
+    height: u64,
+    change: &[usize],
+    wallet_fee: u64,
+    slot_hints: &[u32],
+    relay_floor: u64,
+) -> Result<NativeSpendFacts, Error> {
+    if wallet_fee == 0 {
+        return Err(bad("no wallet fee"));
+    }
+    // The planner's network fee, within the same bounds as a payment's.
+    let n_in = facts.inputs.len() as u64;
+    let n_out = facts.outputs.len() as u64;
+    let old_fee = facts.pages.fee;
+    let asc = parent.active_slot_count;
+    let ls = parent.log_slots;
+    let lowest = fee_breakdown(n_in, n_out, 0, 32).required_total;
+    if old_fee < lowest || old_fee > max_network_fee(n_in, n_out + 1) {
+        return Err(bad("the network fee is outside what the network can require"));
+    }
+    let required_now = fee_breakdown(n_in, n_out, asc, ls).required_total;
+    let required_next = fee_breakdown(n_in, n_out + 1, asc, ls).required_total;
+    let floor = relay_floor.min(crate::tx::RELAY_FLOOR_CEILING);
+    let new_fee = old_fee
+        .checked_add(required_next.saturating_sub(required_now))
+        .ok_or_else(|| bad("fee"))?
+        .max(required_next)
+        .max(floor);
+    if new_fee > max_network_fee(n_in, n_out + 1) {
+        return Err(bad("the network fee is outside what the network can require"));
+    }
+    let cost = new_fee - old_fee + wallet_fee;
+    // Take it from the largest NOID change output; at least 1 μNOID stays.
+    let Some(&change_index) = change.iter().max_by_key(|&&i| facts.outputs[i].output.amount) else {
+        return Err(Error::coded("no_change", "This plan has no NOID change to pay the fee from. Receive a little more NOID and try again."));
+    };
+    let fee_to = parse_address(WALLET_FEE_ADDRESS)?;
+    let change_claim = &facts.outputs[change_index];
+    if change_claim.opening.is_some() || change_claim.output.owner == fee_to || change_claim.output.owner != facts.pages.authority {
+        return Err(bad("change"));
+    }
+    if change_claim.output.amount <= cost {
+        return Err(Error::coded("no_change", "Not enough NOID for the fees. Receive a little more NOID and try again."));
+    }
+    let used: BTreeSet<u32> = facts
+        .inputs
+        .iter()
+        .map(|c| c.input.slot_index)
+        .chain(facts.outputs.iter().map(|c| c.output.slot_index))
+        .collect();
+    let Some(slot) = slot_hints.iter().copied().find(|s| !used.contains(s)) else {
+        return Err(Error::coded("no_slots", "The network did not return a free output slot. Try again."));
+    };
+
+    // Edit the pages: lower the change, raise the fee, append the output.
+    let mut seen = 0usize;
+    let mut lowered = false;
+    'outer: for page in intent.pages.iter_mut().skip(1) {
+        for i in 0..TX_OUTPUTS {
+            if page.body.output_is_live(i) {
+                if seen == change_index {
+                    page.body.outputs[i].amount -= cost;
+                    lowered = true;
+                    break 'outer;
+                }
+                seen += 1;
+            }
+        }
+    }
+    if !lowered {
+        return Err(bad("change"));
+    }
+    intent.pages[0].body.fee = new_fee;
+    append_plain_output(intent, TxOutput { slot_index: slot, amount: wallet_fee, owner: fee_to })?;
+    intent.output_openings.push(None);
+
+    let after = intent.checked(chain, height).map_err(|e| bad(&format!("after adding the fee: {e}")))?;
+    let fee_outputs = after
+        .outputs
+        .iter()
+        .filter(|c| c.opening.is_none() && c.output.owner == fee_to && c.output.amount == wallet_fee)
+        .count();
+    if after.pages.fee != new_fee
+        || after.outputs.len() as u64 != n_out + 1
+        || fee_outputs != 1
+        || after.pages.operation != facts.pages.operation
+        || after.inputs.len() != facts.inputs.len()
+    {
+        return Err(bad("the fee could not be added"));
+    }
+    Ok(after)
+}
+
+/// Prove with the official V4 owner authorization, verify, encode, decode
+/// again and check it is the reviewed transaction. The secret stays here.
+pub(crate) fn prove_and_encode(
+    spend: noid_poseidon2b::primitives::SpendSecret,
+    intent: &mut NativeIntent,
+    chain: [u8; 32],
+    height: u64,
+    txid: &str,
+) -> Result<(Vec<u8>, NativeSpendFacts, u64), Error> {
+    let started = std::time::Instant::now();
+    let bundle = prove_native_asset_authorization(intent, chain, height, OwnerAuthWitness::new(spend), OwnerAuthorizationVersion::V4)
+        .map_err(|e| Error::msg(format!("Could not forge the proof: {e}")))?;
+    let prove_ms = started.elapsed().as_millis() as u64;
+    verify_native_asset_authorization(intent, chain, height, &bundle, OwnerAuthorizationVersion::V4)
+        .map_err(|e| Error::msg(format!("The proof did not verify: {e:?}")))?;
+    intent.authorization_bytes = bundle.to_bytes().map_err(|e| Error::msg(format!("Could not encode the proof: {e}")))?;
+    let bytes = intent.to_bytes().map_err(|e| Error::msg(format!("Could not encode the transaction: {e}")))?;
+    let back = NativeIntent::from_bytes(&bytes).map_err(|e| Error::msg(format!("Encoded transaction is invalid: {e}")))?;
+    let facts = back.checked(chain, height).map_err(|e| Error::msg(format!("Encoded transaction is invalid: {e}")))?;
+    if hex::encode(facts.pages.logical_txid.0) != txid {
+        return Err(Error::msg("Encoded transaction differs from the review."));
+    }
+    Ok((bytes, facts, prove_ms))
+}
+
 /// Append `output` after the intent's last output, keeping the layout the
 /// native format requires: outputs fill pages in order, two per page, and a
 /// page with fewer than two is the last one with any.
-fn append_plain_output(intent: &mut NativeIntent, output: TxOutput) -> Result<(), Error> {
+pub(crate) fn append_plain_output(intent: &mut NativeIntent, output: TxOutput) -> Result<(), Error> {
     let pages = &mut intent.pages;
     // The first data page with room: a page with fewer than two outputs.
     // Pages before it are full; pages after it have none.
@@ -422,20 +494,7 @@ pub fn build_native_send(secret: &MasterSecret, key_index: u32, req: &NativeSend
     let spend = secret.derive_spend_secret(key_index);
     let owner = derive_address(&spend);
     let Prepared { mut intent, chain, height, review } = prepare(owner, req)?;
-    let started = std::time::Instant::now();
-    let bundle = prove_native_asset_authorization(&intent, chain, height, OwnerAuthWitness::new(spend), OwnerAuthorizationVersion::V4)
-        .map_err(|e| Error::msg(format!("Could not forge the proof: {e}")))?;
-    let prove_ms = started.elapsed().as_millis() as u64;
-    verify_native_asset_authorization(&intent, chain, height, &bundle, OwnerAuthorizationVersion::V4)
-        .map_err(|e| Error::msg(format!("The proof did not verify: {e:?}")))?;
-    intent.authorization_bytes = bundle.to_bytes().map_err(|e| Error::msg(format!("Could not encode the proof: {e}")))?;
-    let bytes = intent.to_bytes().map_err(|e| Error::msg(format!("Could not encode the transfer: {e}")))?;
-    // What goes out must decode to the same transfer.
-    let back = NativeIntent::from_bytes(&bytes).map_err(|e| Error::msg(format!("Encoded transfer is invalid: {e}")))?;
-    let facts = back.checked(chain, height).map_err(|e| Error::msg(format!("Encoded transfer is invalid: {e}")))?;
-    if hex::encode(facts.pages.logical_txid.0) != review.txid {
-        return Err(Error::msg("Encoded transfer differs from the review."));
-    }
+    let (bytes, facts, prove_ms) = prove_and_encode(spend, &mut intent, chain, height, &review.txid)?;
     Ok(BuiltNativeSend {
         txid: review.txid.clone(),
         intent_hex: hex::encode(bytes),

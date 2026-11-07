@@ -4,13 +4,15 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { NftTile, TokenRow } from '@/components/AssetRows';
 import { makeFiatOf } from '@/components/TxRow';
-import { Banner, EmptyState, ScreenHeader, Skeleton } from '@/components/ui';
-import { assets, shownAssets, useAssets } from '@/lib/assets';
+import { Avatar, Banner, Button, EmptyState, ListRow, ScreenHeader, Skeleton } from '@/components/ui';
+import { assets, collectionName, shownAssets, useAssets } from '@/lib/assets';
+import { go } from '@/lib/nav';
 import { useWallet } from '@/state/wallet';
 import { colors, space, type } from '@/theme';
 
 export default function AssetsScreen() {
-  const { api, meta, settings, price } = useWallet();
+  const { api, meta, settings, price, status } = useWallet();
+  const canCreate = !!status?.features?.nativeActions;
   const fiatOf = makeFiatOf(price, settings.currency);
   const s = useAssets();
   const [pulling, setPulling] = useState(false);
@@ -51,7 +53,7 @@ export default function AssetsScreen() {
           ) : null
         ) : null}
 
-        {shown && shown.tokens.length === 0 && shown.nfts.length === 0 ? (
+        {shown && shown.tokens.length === 0 && shown.nfts.length === 0 && shown.myCollections.length === 0 ? (
           <EmptyState
             icon="receive"
             title="No tokens yet"
@@ -79,10 +81,30 @@ export default function AssetsScreen() {
           </View>
         ) : null}
 
-        {shown && (shown.collections > 0 || shown.other > 0) ? (
+        {shown && shown.myCollections.length > 0 ? (
+          <View style={{ gap: space.xs }}>
+            <Text style={type.h2}>Your collections</Text>
+            {shown.myCollections.map((c) => (
+              <ListRow
+                key={c.collection}
+                leading={<Avatar icon="image" />}
+                title={collectionName(c)}
+                subtitle={`${c.issuedItems} of ${c.maximumItems} minted`}
+                onPress={canCreate ? () => go({ pathname: '/nft-mint', params: { collection: c.collection } }) : undefined}
+                value={canCreate ? 'Mint' : undefined}
+              />
+            ))}
+          </View>
+        ) : null}
+
+        {shown && canCreate ? (
+          <Button title="Create NFT collection" kind="secondary" icon="plus" onPress={() => go('/collection-new')} />
+        ) : null}
+
+        {shown && (shown.other > 0 || (!canCreate && shown.collections > 0)) ? (
           <Banner tone="neutral">
             {[
-              shown.collections > 0 ? `${shown.collections} NFT collection${shown.collections === 1 ? '' : 's'} you created` : null,
+              !canCreate && shown.collections > 0 ? `${shown.collections} NFT collection${shown.collections === 1 ? '' : 's'} you created` : null,
               shown.other > 0 ? `${shown.other} open trade or pool record${shown.other === 1 ? '' : 's'}` : null,
             ]
               .filter(Boolean)
@@ -96,8 +118,8 @@ export default function AssetsScreen() {
 
         {shown && (shown.tokens.length > 0 || shown.nfts.length > 0) ? (
           <Text style={type.bodySm}>
-            Sending and trading tokens from NOID is coming in an update. Until then, they stay safe at your address, and you can use them
-            in the official Parano1d wallet by restoring your NOID secret there.
+            Trading tokens from NOID is coming in an update. Until then, they stay safe at your address, and you can trade them in the
+            official Parano1d wallet by restoring your NOID secret there.
           </Text>
         ) : null}
       </ScrollView>

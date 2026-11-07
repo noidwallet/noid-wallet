@@ -44,6 +44,19 @@ export function appText(code: string, status: number): string {
   return `The wallet server could not do this right now (error ${status || shown}).`;
 }
 
+const PUBLISH_STATES = new Set(['waiting', 'publishing', 'done', 'expired', 'too_late']);
+const ITEM_STATES = new Set(['queued', 'published', 'unbound', 'failed']);
+function isPublishStatus(r: PublishStatus, txid: string): boolean {
+  return (
+    !!r &&
+    r.txid === txid &&
+    PUBLISH_STATES.has(r.state) &&
+    Array.isArray(r.items) &&
+    r.items.length <= 64 &&
+    r.items.every((i) => !!i && /^[0-9a-f]{64}$/.test(i.metadataHash) && ITEM_STATES.has(i.state))
+  );
+}
+
 const DIRECTIONS = new Set(['sent', 'received', 'self', 'mined', 'contract', 'token_in', 'nft_in']);
 const ADDRESS_RE = /^o1[02-9ac-hj-np-z]{20,100}$/;
 const VERSION_RE = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/;
@@ -140,7 +153,7 @@ export interface Status extends FeeContext {
   syncStage: string;
   peers: number | null;
   /** Optional server features; missing on older servers. */
-  features?: { price?: boolean; push?: boolean; assets?: boolean; media?: boolean; headers?: boolean; nativeSend?: boolean };
+  features?: { price?: boolean; push?: boolean; assets?: boolean; media?: boolean; headers?: boolean; nativeSend?: boolean; nativeActions?: boolean; publish?: boolean };
   /** App versions the server announces (see backend config). */
   app?: { latest?: string | null; min?: string | null };
 }
@@ -162,7 +175,27 @@ export interface Price {
 
 export type NativePrepareBody =
   | { owner: string; action: 'transfer_token'; assetId: string; units: string; recipient: string }
-  | { owner: string; action: 'transfer_nft'; collectionId: string; serial: string; recipient: string };
+  | { owner: string; action: 'transfer_nft'; collectionId: string; serial: string; recipient: string }
+  | { owner: string; action: 'create_collection'; maximumItems: string; metadataHash: string }
+  | { owner: string; action: 'mint_nfts'; collectionId: string; metadataHashes: string[] }
+  | { owner: string; action: 'burn_token'; assetId: string; units: string };
+
+/** One collection's or NFT's details for the server to publish once the transaction confirms. */
+export interface PublishItem {
+  txid: string;
+  intentHex: string;
+  kind: 'collection' | 'nft';
+  metadataHash: string;
+  manifestHex: string;
+  imageHex?: string;
+}
+
+export interface PublishStatus {
+  txid: string;
+  state: 'waiting' | 'publishing' | 'done' | 'expired' | 'too_late';
+  height: number | null;
+  items: { metadataHash: string; kind: string; state: 'queued' | 'published' | 'unbound' | 'failed' }[];
+}
 
 export interface NativePrepared {
   /** The node's NativeClientPlan, passed to the core as it came. */
@@ -382,6 +415,15 @@ export function createApi(baseUrl: string, _installId = '') {
         r.slotHints.every(isCount) &&
         isCount(r.relayFloor);
       return check(r, ok);
+    },
+    /** Hand the server a new collection's or NFT's details to publish after confirmation. */
+    publish: async (item: PublishItem) => {
+      const r = await request<PublishStatus>('/v1/publish', { method: 'POST', body: JSON.stringify(item) }, 60_000);
+      return check(r, isPublishStatus(r, item.txid));
+    },
+    publishStatus: async (txid: string) => {
+      const r = await request<PublishStatus>(`/v1/publish/${txid}`);
+      return check(r, isPublishStatus(r, txid));
     },
     /** Raw headers from `from`, for the core to check (never trusted as given). */
     headers: async (from: number, count = HEADERS_PAGE) => {

@@ -14,7 +14,9 @@ import { rpc as nodeRpc, RpcError, type MempoolStats, type NodeStatus, type RpcM
  * re-runs the official checks, proves and sends the result through
  * /v1/submit. Nothing served here is trusted by the phone.
  *
- * Only plain transfers are offered: no trading, listing, minting or burning.
+ * Offered: token and NFT transfers, creating an NFT collection, minting NFTs
+ * into the phone's own collection, and burning (redeeming) tokens. No
+ * trading, listing or token launches.
  */
 
 const ADDRESS_RE = /^o1[02-9ac-hj-np-z]{20,100}$/;
@@ -26,6 +28,10 @@ const MAX_IN_FLIGHT = 2;
 const MAX_WAITING = 8;
 /** Free output slots handed out for the wallet fee output (the phone uses one). */
 const FEE_SLOT_HINTS = 4;
+/** NFTs per mint request (the protocol allows 253; each needs its picture published). */
+export const MAX_MINT_BATCH = 20;
+/** Largest collection size (the phone checks the same). */
+const MAX_COLLECTION_ITEMS = 1_000_000_000n;
 
 export interface NativeDeps {
   rpc?: <T>(method: RpcMethod, params?: unknown[], timeoutMs?: number) => Promise<T>;
@@ -39,6 +45,9 @@ type Body = {
   collectionId?: unknown;
   serial?: unknown;
   recipient?: unknown;
+  maximumItems?: unknown;
+  metadataHash?: unknown;
+  metadataHashes?: unknown;
 };
 
 function badRequest(message: string) {
@@ -63,23 +72,45 @@ function u64(v: unknown, what: string, min: bigint): string {
 }
 
 /** The planner request, built only from checked fields (the node rejects unknown ones). */
-export function nativeRequest(body: Body): { owner: string; request: Record<string, string> } {
+export function nativeRequest(body: Body): { owner: string; request: Record<string, string | string[]> } {
   const owner = address(body.owner, "The sender");
-  const recipient = address(body.recipient, "The recipient");
-  if (recipient === owner) throw badRequest("You can't send to your own address.");
-  if (body.action === "transfer_token") {
-    return {
-      owner,
-      request: { action: "transfer_token", asset_id: id(body.assetId, "The token ID"), units: u64(body.units, "The amount", 1n), recipient },
-    };
+  switch (body.action) {
+    case "transfer_token":
+    case "transfer_nft": {
+      const recipient = address(body.recipient, "The recipient");
+      if (recipient === owner) throw badRequest("You can't send to your own address.");
+      if (body.action === "transfer_token") {
+        return {
+          owner,
+          request: { action: "transfer_token", asset_id: id(body.assetId, "The token ID"), units: u64(body.units, "The amount", 1n), recipient },
+        };
+      }
+      return {
+        owner,
+        request: { action: "transfer_nft", collection_id: id(body.collectionId, "The collection ID"), serial: u64(body.serial, "The serial", 0n), recipient },
+      };
+    }
+    case "create_collection": {
+      const max = u64(body.maximumItems, "The collection size", 1n);
+      if (BigInt(max) > MAX_COLLECTION_ITEMS) throw badRequest("The collection size is out of range.");
+      return { owner, request: { action: "create_collection", maximum_items: max, metadata_hash: id(body.metadataHash, "The metadata hash") } };
+    }
+    case "mint_nfts": {
+      const collection_id = id(body.collectionId, "The collection ID");
+      const hashes = body.metadataHashes;
+      if (!Array.isArray(hashes) || hashes.length < 1 || hashes.length > MAX_MINT_BATCH) {
+        throw badRequest(`Mint from 1 to ${MAX_MINT_BATCH} NFTs at a time.`);
+      }
+      const metadata = hashes.map((h) => id(h, "The metadata hash"));
+      // One NFT uses the planner's single mint, which the official wallet uses too.
+      if (metadata.length === 1) return { owner, request: { action: "mint_nft", collection_id, metadata_hash: metadata[0]! } };
+      return { owner, request: { action: "mint_nfts", collection_id, metadata_hashes: metadata } };
+    }
+    case "burn_token":
+      return { owner, request: { action: "burn_token", asset_id: id(body.assetId, "The token ID"), units: u64(body.units, "The amount", 1n) } };
+    default:
+      throw badRequest("This action is not supported.");
   }
-  if (body.action === "transfer_nft") {
-    return {
-      owner,
-      request: { action: "transfer_nft", collection_id: id(body.collectionId, "The collection ID"), serial: u64(body.serial, "The serial", 0n), recipient },
-    };
-  }
-  throw badRequest("Only token and NFT transfers are supported.");
 }
 
 export function registerNativeRoutes(app: FastifyInstance, deps: NativeDeps = {}) {
@@ -91,7 +122,7 @@ export function registerNativeRoutes(app: FastifyInstance, deps: NativeDeps = {}
     "/v1/native/prepare",
     // Planning is heavy for the node (it scans the address's records), so a
     // phone gets a few plans a minute; a send needs one or two.
-    { config: { rateLimit: { max: 5, timeWindow: "1 minute" } }, bodyLimit: 4096 },
+    { config: { rateLimit: { max: 5, timeWindow: "1 minute" } }, bodyLimit: 8192 },
     async (req, reply) => {
       const { owner, request } = nativeRequest(req.body ?? {});
       if (inFlight >= MAX_IN_FLIGHT) {

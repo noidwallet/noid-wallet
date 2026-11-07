@@ -6,7 +6,7 @@ import { fiat } from '@/lib/safety';
 import type { Currency, PendingTx } from '@/lib/storage';
 import { colors } from '@/theme';
 import type { IconName } from '@/components/Icon';
-import { sentItem } from '@/lib/sentItems';
+import { sentLabel } from '@/lib/sentItems';
 import { itemLookup, useAssets } from '@/lib/assets';
 import { arrivalKind, isArrival, receivedLabel } from '@/lib/receivedItems';
 
@@ -78,9 +78,9 @@ function PaymentRow({ item, nameOf, fiatOf, hidden }: RowOpts & { item: HistoryI
   const shown = item.direction === 'self' ? item.fee : item.amount + (item.direction === 'sent' ? item.fee + (item.walletFee ?? 0) : 0);
   const who = item.counterparty && item.direction !== 'self' ? nameOf(item.counterparty) : null;
   // A token or NFT this phone sent: say what went; the NOID shown is what it cost.
-  const sentThing = item.direction === 'contract' ? sentItem(item.txid) : null;
+  const sentThing = item.direction === 'contract' ? sentLabel(item.txid) : null;
   const sign = sentThing ? '−' : item.direction === 'contract' ? '' : outgoing ? '−' : '+';
-  const label = sentThing ? `Sent ${sentThing}` : TX_LABEL[item.direction];
+  const label = sentThing ?? TX_LABEL[item.direction];
   return (
     <ListRow
       leading={<Avatar icon={sentThing ? 'send' : TX_ICON[item.direction]} tone={outgoing ? 'neutral' : 'success'} />}
@@ -102,6 +102,9 @@ const PENDING_LABEL: Record<PendingTx['kind'], string> = {
   claim: 'Claiming gift',
   token: 'Sending token',
   nft: 'Sending NFT',
+  collection: 'Creating collection',
+  mint: 'Minting',
+  burn: 'Burning',
 };
 
 /** Shown for the few seconds between "confirmed" and the history row arriving. */
@@ -112,6 +115,9 @@ const CONFIRMED_LABEL: Record<PendingTx['kind'], string> = {
   claim: 'Gift claimed',
   token: 'Token sent',
   nft: 'NFT sent',
+  collection: 'Collection created',
+  mint: 'Minted',
+  burn: 'Burned',
 };
 
 export function PendingRow({ item, nameOf, fiatOf, hidden }: RowOpts & { item: PendingTx }) {
@@ -125,6 +131,8 @@ export function PendingRow({ item, nameOf, fiatOf, hidden }: RowOpts & { item: P
         ? 'Gift card'
         : (item.kind === 'token' || item.kind === 'nft') && item.item
           ? `${item.item} to ${item.to ? nameOf(item.to) : 'someone'}`
+          : (item.kind === 'collection' || item.kind === 'mint' || item.kind === 'burn') && item.item
+            ? item.item
           : item.to
             ? nameOf(item.to)
             : 'To yourself';

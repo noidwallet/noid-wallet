@@ -11,6 +11,8 @@ pub mod chain;
 pub mod fees;
 pub mod headers;
 pub mod keys;
+pub mod media;
+pub mod native_actions;
 pub mod native_send;
 pub mod tx;
 

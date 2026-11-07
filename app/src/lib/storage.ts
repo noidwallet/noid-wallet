@@ -27,6 +27,7 @@ const RECIPIENTS_FILE = 'recipients-v1.json';
 /** The phone's own view of the chain (public data, checked by the core). */
 const CHAIN_FILE = 'chain-v1.json';
 const SENT_ITEMS_FILE = 'sent-items-v1.json';
+const PUBLISH_FILE = 'publish-v1.json';
 /** Highest gift number ever used on this phone; never reset, never reused. */
 const GIFT_HIGH_WATER = 'noid.gifthw.v1';
 
@@ -97,8 +98,10 @@ export interface PendingTx {
   /**
    * gift: funding a gift card. claim: moving a gift into this wallet (its inputs are not ours).
    * token, nft: sending a token or NFT (`amount` is 0 NOID; `item` says what went).
+   * collection, mint, burn: creating an NFT collection, minting NFTs, burning
+   *   tokens (`amount` is 0 NOID; `item` says what was done).
    */
-  kind: 'send' | 'consolidate' | 'gift' | 'claim' | 'token' | 'nft';
+  kind: 'send' | 'consolidate' | 'gift' | 'claim' | 'token' | 'nft' | 'collection' | 'mint' | 'burn';
   /** For token and NFT sends: what was sent, as shown ("30 NEMO", "Cool Cats #3"). */
   item?: string;
   /**
@@ -277,6 +280,12 @@ export const storage = {
     return r && typeof r === 'object' && !Array.isArray(r) ? (r as Record<string, string>) : {};
   },
   saveSentItems: (m: Record<string, string>) => writeFileJson(SENT_ITEMS_FILE, m),
+  /** Collection and NFT details still to hand to the server (lib/publishQueue.ts). */
+  loadPublishQueue: (): unknown[] => {
+    const r = readFileJson<unknown>(PUBLISH_FILE, []);
+    return Array.isArray(r) ? r : [];
+  },
+  savePublishQueue: (q: unknown[]) => writeFileJson(PUBLISH_FILE, q),
   loadChain: () => readFileJson<unknown>(CHAIN_FILE, null),
   saveChain: (state: unknown) => writeFileJson(CHAIN_FILE, state),
   clearChain() {
@@ -292,7 +301,7 @@ export const storage = {
 
   async wipe() {
     await Promise.all([SECRET, META].map((k) => SecureStore.deleteItemAsync(k)));
-    const files = [PENDING_FILE, CONTACTS_FILE, GIFTS_FILE, SNAPSHOT_FILE, RECIPIENTS_FILE, REFUSALS_FILE, PRICE_GUARD_FILE, CHAIN_FILE, SENT_ITEMS_FILE];
+    const files = [PENDING_FILE, CONTACTS_FILE, GIFTS_FILE, SNAPSHOT_FILE, RECIPIENTS_FILE, REFUSALS_FILE, PRICE_GUARD_FILE, CHAIN_FILE, SENT_ITEMS_FILE, PUBLISH_FILE];
     // Also the half-written copies, so an old wallet's list can never come back.
     for (const name of [...files, ...files.map((n) => `${n}.tmp`)]) {
       try {

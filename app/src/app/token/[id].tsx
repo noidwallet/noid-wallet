@@ -69,7 +69,11 @@ export default function TokenDetail() {
 
       {status?.features?.nativeSend ? (
         <Button title={`Send ${symbol && !posesAsNoid(token) ? symbol : 'token'}`} icon="send" onPress={() => go({ pathname: '/send', params: { asset: `token:${token.assetId}` } })} />
-      ) : (
+      ) : null}
+      {status?.features?.nativeActions ? (
+        <Button title="Burn for NOID backing" kind="tertiary" onPress={() => go({ pathname: '/token-burn', params: { id: token.assetId } })} />
+      ) : null}
+      {status?.features?.nativeSend ? null : (
         <Banner tone="neutral">
           Your wallet server can’t prepare token transfers yet. The token is safe at your address, and you can use it in the official Parano1d
           wallet by restoring your NOID secret there.

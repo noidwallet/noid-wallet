@@ -36,6 +36,11 @@ export const config = {
    * server, checked by the phone against the hashes in State). MEDIA_ORIGIN=off
    * turns it off.
    */
+  /**
+   * tools/receipt, built for this server: builds the receipts that publish
+   * new collection and NFT details to the media service. Missing: off.
+   */
+  receiptTool: process.env.RECEIPT_TOOL ?? "/usr/local/bin/noid-receipt",
   mediaOrigin: process.env.MEDIA_ORIGIN === "off" ? undefined : (process.env.MEDIA_ORIGIN ?? "https://tradedata.parano1d.org/"),
 };
 

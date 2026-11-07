@@ -1,6 +1,7 @@
 # Rust
 core/target/
 tools/headers-check/target/
+tools/receipt/target/
 headers*.jsonl
 # Node / Expo
 node_modules/
