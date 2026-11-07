@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { ApiError, type Api, type NativePrepareBody } from './api';
 import type { BuiltNativeAction, NativeAction, NativeActionReview } from './core';
 import { ActionFeeChanged, executeNativeAction, reviewNativeAction, walletFeeOf } from './nativeActions';
-import { resetRefusals, SubmitUnknown } from './send';
+import { checkRefusals, resetRefusals, SubmitUnknown } from './send';
 import type { PendingTx } from './storage';
 import { BURN_WALLET_FEE, COLLECTION_WALLET_FEE, MINT_WALLET_FEE_PER_NFT } from './walletFee';
 
@@ -89,7 +89,7 @@ function harness(action: NativeAction, opts: { submits?: ('ok' | 'lost' | 'rejec
     reviewed: review(action),
     itemLabel: 'Night Garden',
     core,
-    onBuilt: (b: BuiltNativeAction) => void calls.built.push(b.txid),
+    onSent: (b: BuiltNativeAction) => void calls.built.push(b.txid),
     utxos: async () => [{ slotIndex: 7, value: 1_000_000, creationId: '42' }],
   };
   return { c, store, calls };
@@ -168,12 +168,27 @@ test('execute: a different build is not sent; a lost reply keeps the saved one',
   assert.equal(diff.calls.submit.length, 0);
   assert.equal(diff.store.size, 0);
   assert.deepEqual(diff.calls.built, []);
+  const refused = harness(create, { submits: ['rejected'] });
+  await assert.rejects(executeNativeAction(refused.c), /no/);
+  assert.deepEqual(refused.calls.built, []); // a refused transaction's details are never handed over
 
   const lost = harness(create, { submits: ['lost'] });
   await assert.rejects(executeNativeAction(lost.c), (e) => e instanceof SubmitUnknown && e.txid === 't1');
   assert.equal(lost.store.get('t1')?.state, 'submitting');
   // Its details were queued: the transaction may still go through.
   assert.deepEqual(lost.calls.built, ['t1']);
+});
+
+test('execute: a refused burn that spent no NOID still makes the next one reuse its token reserve', async () => {
+  const noNoid = { noidInputs: [], recordInputSlots: [3, 2] };
+  const h = harness(burn, { submits: ['rejected'], built: noNoid });
+  await assert.rejects(executeNativeAction(h.c));
+  // A different reserve record (the first burn may have confirmed): refused.
+  assert.throws(() => checkRefusals(ME, [], [], Date.now(), 290_000, [9, 8]), /refused/);
+  // The same reserve record: only one of the two can ever confirm.
+  assert.doesNotThrow(() => checkRefusals(ME, [], [], Date.now(), 290_000, [3, 5]));
+  // Plain NOID payments aren't blocked by a records-only refusal.
+  assert.doesNotThrow(() => checkRefusals(ME, [{ slotIndex: 7, value: 1, creationId: '1' }], [7], Date.now(), 290_000));
 });
 
 test('execute: refuses while another transaction is unresolved', async () => {

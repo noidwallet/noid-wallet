@@ -92,11 +92,10 @@ export interface NativeActionOpts {
   itemLabel: string;
   onStage?: (stage: Stage, attempt: number) => void;
   /**
-   * Called once the transaction is saved and about to be sent: the moment its
-   * details can be queued for publishing (it may go through even if the reply
-   * is lost).
+   * Called once the network has the transaction, or may have it (a lost
+   * reply): the moment its details can be handed over for publishing.
    */
-  onBuilt?: (built: BuiltNativeAction) => void;
+  onSent?: (built: BuiltNativeAction) => void;
   knownBlockId?: (height: number) => string | null;
   /** Test hooks. */
   core?: ActionCore;
@@ -128,13 +127,14 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
       throw new Error('The wallet built a different transaction than the one you reviewed, so it was not sent. Try again.');
     }
     const noidSlots = built.noidInputs.map((i) => i.slotIndex);
+    const recordSlots = built.recordInputSlots;
     const locked = pendingInputs(c.pending);
     if (noidSlots.some((s) => locked.has(s))) {
       throw new Error('This would reuse NOID from a payment that hasn’t confirmed yet. Try again in a minute.');
     }
     const utxos = c.utxos ? await c.utxos() : (await c.api.utxos(c.address)).utxos;
     try {
-      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight);
+      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, recordSlots);
     } catch (e) {
       if (!(e instanceof RefusedButSpent)) throw e;
       throw new RefusedButSpent(
@@ -162,23 +162,27 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
       builtAtHeight: b.parentHeight,
     };
     await c.record(record);
-    c.onBuilt?.(built);
 
     c.onStage?.('submitting', attempt);
     try {
       await c.api.submit(built.intentHex, built.txid);
     } catch (e) {
-      if (!(e instanceof ApiError) || e.ambiguous) throw new SubmitUnknown(built.txid);
+      if (!(e instanceof ApiError) || e.ambiguous) {
+        // It may still go through: its details are queued all the same.
+        c.onSent?.(built);
+        throw new SubmitUnknown(built.txid);
+      }
       await c.discard(built.txid);
-      noteRefused(c.address, noidSlots, b.parentHeight);
+      noteRefused(c.address, noidSlots, b.parentHeight, recordSlots);
       lastError = e;
       if (!e.retryable) throw e;
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       continue;
     }
-    clearRefusals(c.address, noidSlots);
+    clearRefusals(c.address, noidSlots, recordSlots);
     const sent: PendingTx = { ...record, state: 'submitted' };
     await c.record(sent);
+    c.onSent?.(built);
     return { built, pending: sent };
   }
   throw lastError instanceof Error ? lastError : new Error('The transaction could not be sent. Try again.');

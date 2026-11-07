@@ -104,7 +104,7 @@ export default function GiftDetail() {
   const g = gift;
   const amount = formatNoid(g.amount);
   const shareText = link
-    ? `I sent you a NOID gift card: ${amount} NOID${g.message ? ` — “${g.message}”` : ''}. Open this link to claim it with the NOID wallet: ${link}`
+    ? `I sent you a NOID gift card: ${amount} NOID${g.message ? `: “${g.message}”` : ''}. Open this link to claim it with the NOID wallet: ${link}`
     : '';
   // Until the chain answers, show what this phone last knew (never guess "sending").
   const shown: GiftState = state ?? g.status;

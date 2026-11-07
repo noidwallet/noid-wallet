@@ -26,7 +26,15 @@ import { rpc as nodeRpc, type ChainInfo, type RpcMethod } from "./rpc.js";
  *
  * Nothing here is trusted by anyone: the phone already committed the hashes
  * on chain, and the media service and every wallet check manifest, picture
- * and receipt themselves. Limits keep the queue and storage bounded.
+ * and receipt themselves.
+ *
+ * Abuse limits: an item is only queued for a transaction the node already
+ * has (mempool or chain), with an intent that is that exact transaction and
+ * creates that exact item (`noid-receipt` check mode). So junk can't be
+ * queued for someone else's transaction, and every job costs its sender a
+ * real transaction. Active jobs and stored bytes (intents included) are
+ * capped, intents and pictures are dropped as soon as a job ends, and
+ * permanent refusals by the media service are not retried.
  */
 
 const ID_RE = /^[0-9a-f]{64}$/;
@@ -39,15 +47,18 @@ const METADATA_DOMAIN = new TextEncoder().encode("Parano1d/native-metadata/v1\0"
 const IMAGE_DOMAIN = new TextEncoder().encode("Parano1d/native-image/v1\0");
 /** One collection, or one mint batch (native.ts MAX_MINT_BATCH). */
 const MAX_ITEMS_PER_TX = 20;
-const MAX_INTENTS_PER_TX = 4;
-/** Unpublished pictures kept at once, in all. */
+/** Transactions being worked on at once. */
+const MAX_ACTIVE_JOBS = 500;
+/** Unpublished pictures, details and intents kept at once, in all. */
 const MAX_PENDING_BYTES = 300 * 1024 * 1024;
 /** Build the receipt after this many blocks on top (reorg margin)... */
 const CONFIRMATIONS = 2;
 /** ...and before the node prunes the body (18 + 18 + 6 = 42 blocks retained). */
 const LAST_CHANCE_DEPTH = 40;
 /** A transaction not confirmed within this long is dropped. */
-const WAIT_MS = 3 * 60 * 60 * 1000;
+const WAIT_MS = 90 * 60 * 1000;
+/** Publishing gives up on what is left after this long. */
+const PUBLISH_DEADLINE_MS = 6 * 60 * 60 * 1000;
 const MAX_PUBLISH_ATTEMPTS = 8;
 const KEEP_DONE_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -57,10 +68,11 @@ export interface PublishDeps {
   mediaOrigin?: string;
   /** Path to the noid-receipt tool. Unset or missing: off. */
   receiptTool?: string;
-  /** Replaces running the tool (tests). */
+  /** Replace running the tool (tests). */
   buildReceipt?: (input: ReceiptInput) => Promise<ReceiptOutput>;
+  checkIntent?: (input: CheckInput) => Promise<CheckOutput>;
   /** Replaces the POST to the media service (tests). */
-  postPublish?: (upload: Upload) => Promise<boolean>;
+  postPublish?: (upload: Upload) => Promise<PostResult>;
   log?: (m: string) => void;
   now?: () => number;
 }
@@ -75,9 +87,24 @@ export interface ReceiptInput {
 export interface ReceiptOutput {
   receipt_hex?: string;
   height?: number;
-  bound?: { kind: string; metadata_hash: string }[];
+  bound?: Bound[];
   error?: string;
 }
+export interface CheckInput {
+  mode: "check";
+  txid: string;
+  intent_hex: string;
+}
+export interface CheckOutput {
+  bound?: Bound[];
+  error?: string;
+}
+export interface Bound {
+  kind: string;
+  metadata_hash: string;
+}
+/** ok: published. retry: try later. permanent: the media service refused it for good. */
+export type PostResult = "ok" | "retry" | "permanent";
 export interface Upload {
   schema: 1;
   metadata_hash: string;
@@ -154,6 +181,8 @@ export function checkItem(body: Body): CheckedItem {
   } catch {
     throw badRequest("The details could not be read.");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw badRequest("The details could not be read.");
+  if (parsed.image !== undefined && (!parsed.image || typeof parsed.image !== "object")) throw badRequest("The details could not be read.");
   if (parsed.schema !== 1 || parsed.kind !== body.kind) throw badRequest("The details are for a different kind of asset.");
   let image: Buffer | null = null;
   if (parsed.image) {
@@ -188,15 +217,13 @@ export function migratePublish(db: Db) {
       txid TEXT PRIMARY KEY,
       created_at INTEGER NOT NULL,
       state TEXT NOT NULL,            -- waiting | publishing | done | expired | too_late
+      intent_hex TEXT,                -- dropped once the receipt is built or the job ends
+      bound TEXT NOT NULL,            -- JSON: the items the transaction creates
       height INTEGER,
       receipt_hex TEXT,
+      published_from INTEGER,         -- when publishing started
       updated_at INTEGER NOT NULL,
       error TEXT
-    );
-    CREATE TABLE IF NOT EXISTS publish_intents (
-      txid TEXT NOT NULL,
-      intent_hex TEXT NOT NULL,
-      PRIMARY KEY (txid, intent_hex)
     );
     CREATE TABLE IF NOT EXISTS publish_items (
       txid TEXT NOT NULL,
@@ -212,7 +239,7 @@ export function migratePublish(db: Db) {
   `);
 }
 
-async function runTool(tool: string, input: ReceiptInput): Promise<ReceiptOutput> {
+async function runTool<T>(tool: string, input: object): Promise<T> {
   return new Promise((resolve, reject) => {
     const child = spawn(tool, [], { stdio: ["pipe", "pipe", "ignore"], timeout: 30_000 });
     let out = "";
@@ -222,9 +249,11 @@ async function runTool(tool: string, input: ReceiptInput): Promise<ReceiptOutput
       if (out.length > 4 * 1024 * 1024) child.kill();
     });
     child.on("error", reject);
+    // A tool that exits before reading everything must not crash the server.
+    child.stdin.on("error", () => {});
     child.on("close", () => {
       try {
-        resolve(JSON.parse(out) as ReceiptOutput);
+        resolve(JSON.parse(out) as T);
       } catch {
         reject(new Error("noid-receipt gave no answer"));
       }
@@ -253,31 +282,55 @@ export class Publisher {
   }
 
   private pendingBytes(): number {
-    const r = this.db.prepare("SELECT COALESCE(SUM(LENGTH(image) + LENGTH(manifest)), 0) AS n FROM publish_items WHERE state = 'queued'").get() as { n: number };
-    return r.n;
+    const items = this.db.prepare("SELECT COALESCE(SUM(LENGTH(image) + LENGTH(manifest)), 0) AS n FROM publish_items WHERE state = 'queued'").get() as { n: number };
+    const intents = this.db.prepare("SELECT COALESCE(SUM(LENGTH(intent_hex)), 0) AS n FROM publish_jobs WHERE intent_hex IS NOT NULL").get() as { n: number };
+    return items.n + intents.n;
   }
 
-  /** Queue one item. Returns false when the queue is full. */
-  enqueue(item: CheckedItem): "queued" | "full" | "closed" | "too_many" {
-    const t = this.now();
-    const job = this.db.prepare("SELECT state FROM publish_jobs WHERE txid = ?").get(item.txid) as { state: string } | undefined;
+  private checkIntent(input: CheckInput): Promise<CheckOutput> {
+    return this.deps.checkIntent ? this.deps.checkIntent(input) : runTool<CheckOutput>(this.deps.receiptTool!, input);
+  }
+
+  /** Queue one item, if the transaction is real and creates it. */
+  async enqueue(item: CheckedItem): Promise<"queued" | "full" | "closed" | "too_many" | "not_seen" | "unbound" | "unavailable"> {
+    let job = this.db.prepare("SELECT state, bound FROM publish_jobs WHERE txid = ?").get(item.txid) as { state: string; bound: string } | undefined;
     if (job && job.state !== "waiting" && job.state !== "publishing") return "closed";
-    const exists = this.db.prepare("SELECT 1 FROM publish_items WHERE txid = ? AND metadata_hash = ?").get(item.txid, item.metadataHash);
-    if (!exists) {
-      const count = (this.db.prepare("SELECT COUNT(*) AS n FROM publish_items WHERE txid = ?").get(item.txid) as { n: number }).n;
-      if (count >= MAX_ITEMS_PER_TX) return "too_many";
-      if (this.pendingBytes() + item.manifest.length + (item.image?.length ?? 0) > MAX_PENDING_BYTES) return "full";
-    }
-    const intents = (this.db.prepare("SELECT COUNT(*) AS n FROM publish_intents WHERE txid = ?").get(item.txid) as { n: number }).n;
-    const knownIntent = this.db.prepare("SELECT 1 FROM publish_intents WHERE txid = ? AND intent_hex = ?").get(item.txid, item.intentHex);
-    if (!knownIntent && intents >= MAX_INTENTS_PER_TX) return "too_many";
-    this.db.transaction(() => {
-      this.db.prepare("INSERT OR IGNORE INTO publish_jobs (txid, created_at, state, updated_at) VALUES (?, ?, 'waiting', ?)").run(item.txid, t, t);
-      this.db.prepare("INSERT OR IGNORE INTO publish_intents (txid, intent_hex) VALUES (?, ?)").run(item.txid, item.intentHex);
+    let bound: Bound[];
+    if (job) {
+      bound = JSON.parse(job.bound) as Bound[];
+    } else {
+      const active = (this.db.prepare("SELECT COUNT(*) AS n FROM publish_jobs WHERE state IN ('waiting', 'publishing')").get() as { n: number }).n;
+      if (active >= MAX_ACTIVE_JOBS) return "full";
+      if (this.pendingBytes() + item.intentHex.length > MAX_PENDING_BYTES) return "full";
+      // Only transactions the node already has: in its mempool or on chain.
+      const seen = (await this.call<unknown | null>("getMempoolEntry", [item.txid])) ?? (await this.call<unknown | null>("getTx", [item.txid]));
+      if (!seen) return "not_seen";
+      let checked: CheckOutput;
+      try {
+        checked = await this.checkIntent({ mode: "check", txid: item.txid, intent_hex: item.intentHex });
+      } catch (e) {
+        this.log(`publish check: ${(e as Error).message.slice(0, 200)}`);
+        return "unavailable";
+      }
+      if (!Array.isArray(checked.bound)) return "unbound";
+      bound = checked.bound;
+      const t = this.now();
       this.db
-        .prepare("INSERT OR IGNORE INTO publish_items (txid, metadata_hash, kind, manifest, image, state) VALUES (?, ?, ?, ?, ?, 'queued')")
-        .run(item.txid, item.metadataHash, item.kind, item.manifest, item.image);
-    })();
+        .prepare("INSERT OR IGNORE INTO publish_jobs (txid, created_at, state, intent_hex, bound, updated_at) VALUES (?, ?, 'waiting', ?, ?, ?)")
+        .run(item.txid, t, item.intentHex, JSON.stringify(bound), t);
+      job = this.db.prepare("SELECT state, bound FROM publish_jobs WHERE txid = ?").get(item.txid) as { state: string; bound: string };
+      bound = JSON.parse(job.bound) as Bound[];
+    }
+    // The transaction must create exactly this item.
+    if (!bound.some((b) => b.kind === item.kind && b.metadata_hash === item.metadataHash)) return "unbound";
+    const exists = this.db.prepare("SELECT 1 FROM publish_items WHERE txid = ? AND metadata_hash = ?").get(item.txid, item.metadataHash);
+    if (exists) return "queued";
+    const count = (this.db.prepare("SELECT COUNT(*) AS n FROM publish_items WHERE txid = ?").get(item.txid) as { n: number }).n;
+    if (count >= MAX_ITEMS_PER_TX) return "too_many";
+    if (this.pendingBytes() + item.manifest.length + (item.image?.length ?? 0) > MAX_PENDING_BYTES) return "full";
+    this.db
+      .prepare("INSERT OR IGNORE INTO publish_items (txid, metadata_hash, kind, manifest, image, state) VALUES (?, ?, ?, ?, ?, 'queued')")
+      .run(item.txid, item.metadataHash, item.kind, item.manifest, item.image);
     return "queued";
   }
 
@@ -299,7 +352,10 @@ export class Publisher {
     }
   }
 
-  private setJob(txid: string, fields: { state?: string; height?: number | null; receipt_hex?: string | null; error?: string | null }) {
+  private setJob(
+    txid: string,
+    fields: { state?: string; height?: number | null; receipt_hex?: string | null; intent_hex?: null; published_from?: number | null; error?: string | null },
+  ) {
     const sets: string[] = ["updated_at = ?"];
     const vals: unknown[] = [this.now()];
     for (const [k, v] of Object.entries(fields)) {
@@ -315,18 +371,23 @@ export class Publisher {
     const old = this.db.prepare("SELECT txid FROM publish_jobs WHERE state NOT IN ('waiting', 'publishing') AND updated_at < ?").all(t - KEEP_DONE_MS) as { txid: string }[];
     for (const { txid } of old) this.forget(txid);
 
-    const jobs = this.db.prepare("SELECT txid, created_at, state, height, receipt_hex FROM publish_jobs WHERE state IN ('waiting', 'publishing') ORDER BY created_at LIMIT 50").all() as {
+    const jobs = this.db
+      .prepare("SELECT txid, created_at, state, height, receipt_hex, intent_hex, published_from FROM publish_jobs WHERE state IN ('waiting', 'publishing') ORDER BY created_at LIMIT ?")
+      .all(MAX_ACTIVE_JOBS) as {
       txid: string;
       created_at: number;
       state: string;
       height: number | null;
       receipt_hex: string | null;
+      intent_hex: string | null;
+      published_from: number | null;
     }[];
     if (jobs.length === 0) return;
     const chain = await this.call<ChainInfo>("getChainInfo");
     for (const job of jobs) {
       try {
         if (job.state === "waiting") await this.tryReceipt(job, chain.height, t);
+        else if (job.published_from !== null && t - job.published_from > PUBLISH_DEADLINE_MS) this.dropPictures(job.txid, "done", "publishing took too long");
         else await this.tryPublish(job.txid, job.receipt_hex!, t);
       } catch (e) {
         this.log(`publish ${job.txid.slice(0, 12)}: ${(e as Error).message.slice(0, 200)}`);
@@ -337,17 +398,16 @@ export class Publisher {
   private forget(txid: string) {
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM publish_items WHERE txid = ?").run(txid);
-      this.db.prepare("DELETE FROM publish_intents WHERE txid = ?").run(txid);
       this.db.prepare("DELETE FROM publish_jobs WHERE txid = ?").run(txid);
     })();
   }
 
   private dropPictures(txid: string, state: string, error: string) {
     this.db.prepare("UPDATE publish_items SET image = NULL, state = 'failed' WHERE txid = ? AND state = 'queued'").run(txid);
-    this.setJob(txid, { state, error });
+    this.setJob(txid, { state, error, intent_hex: null });
   }
 
-  private async tryReceipt(job: { txid: string; created_at: number; height: number | null }, tip: number, t: number) {
+  private async tryReceipt(job: { txid: string; created_at: number; height: number | null; intent_hex: string | null }, tip: number, t: number) {
     const info = await this.call<{ height: number } | null>("getTx", [job.txid]);
     if (!info) {
       if (t - job.created_at > WAIT_MS) this.dropPictures(job.txid, "expired", "not confirmed in time");
@@ -365,21 +425,11 @@ export class Publisher {
       this.call<string | null>("getHeaderByHeight", [height]),
       this.call<string | null>("getHeaderByHeight", [height - 1]),
     ]);
-    if (!block || !header || !parent) return;
-    const intents = this.db.prepare("SELECT intent_hex FROM publish_intents WHERE txid = ?").all(job.txid) as { intent_hex: string }[];
-    let built: ReceiptOutput | null = null;
-    let lastError = "";
-    for (const { intent_hex } of intents) {
-      const input: ReceiptInput = { block_hex: block, header_hex: header, parent_hex: parent, txid: job.txid, intent_hex };
-      const out = this.deps.buildReceipt ? await this.deps.buildReceipt(input) : await runTool(this.deps.receiptTool!, input);
-      if (out.receipt_hex && out.height === height) {
-        built = out;
-        break;
-      }
-      lastError = out.error ?? "no receipt";
-    }
-    if (!built) {
-      this.setJob(job.txid, { error: lastError.slice(0, 200) });
+    if (!block || !header || !parent || !job.intent_hex) return;
+    const input: ReceiptInput = { block_hex: block, header_hex: header, parent_hex: parent, txid: job.txid, intent_hex: job.intent_hex };
+    const built = this.deps.buildReceipt ? await this.deps.buildReceipt(input) : await runTool<ReceiptOutput>(this.deps.receiptTool!, input);
+    if (!built.receipt_hex || built.height !== height) {
+      this.setJob(job.txid, { error: (built.error ?? "no receipt").slice(0, 200) });
       return;
     }
     const bound = new Set((built.bound ?? []).map((b) => `${b.kind}:${b.metadata_hash}`));
@@ -389,8 +439,8 @@ export class Publisher {
         this.db.prepare("UPDATE publish_items SET state = 'unbound', image = NULL WHERE txid = ? AND metadata_hash = ?").run(job.txid, it.metadata_hash);
       }
     }
-    this.setJob(job.txid, { state: "publishing", receipt_hex: built.receipt_hex!, error: null });
-    await this.tryPublish(job.txid, built.receipt_hex!, t);
+    this.setJob(job.txid, { state: "publishing", receipt_hex: built.receipt_hex, published_from: t, error: null });
+    await this.tryPublish(job.txid, built.receipt_hex, t);
   }
 
   private async tryPublish(txid: string, receiptHex: string, t: number) {
@@ -398,8 +448,8 @@ export class Publisher {
     // service checks the same with its own node).
     const verified = await this.call<{ merkle_valid?: boolean; canonical?: boolean; confirmed?: boolean }>("verifyReceipt", [receiptHex]);
     if (!verified?.merkle_valid || !verified.canonical || !verified.confirmed) {
-      // A reorg: start over from the block.
-      if (verified?.merkle_valid && verified.canonical === false) this.setJob(txid, { state: "waiting", receipt_hex: null, height: null });
+      // A reorg: start over from the block (the intent is kept until the job ends).
+      if (verified?.merkle_valid && verified.canonical === false) this.setJob(txid, { state: "waiting", receipt_hex: null, height: null, published_from: null });
       return;
     }
     const items = this.db
@@ -413,17 +463,17 @@ export class Publisher {
         image_hex: it.image ? it.image.toString("hex") : null,
         receipt_hex: receiptHex,
       };
-      let ok = false;
+      let result: PostResult = "retry";
       try {
-        ok = this.deps.postPublish ? await this.deps.postPublish(upload) : await this.post(upload);
+        result = this.deps.postPublish ? await this.deps.postPublish(upload) : await this.post(upload);
       } catch {
-        ok = false;
+        result = "retry";
       }
-      if (ok) {
+      if (result === "ok") {
         this.db.prepare("UPDATE publish_items SET state = 'published', image = NULL WHERE txid = ? AND metadata_hash = ?").run(txid, it.metadata_hash);
       } else {
         const attempts = it.attempts + 1;
-        const state = attempts >= MAX_PUBLISH_ATTEMPTS ? "failed" : "queued";
+        const state = result === "permanent" || attempts >= MAX_PUBLISH_ATTEMPTS ? "failed" : "queued";
         const next = t + Math.min(60_000 * 2 ** attempts, 6 * 60 * 60 * 1000);
         this.db
           .prepare("UPDATE publish_items SET attempts = ?, next_try = ?, state = ?, image = CASE WHEN ? = 'failed' THEN NULL ELSE image END WHERE txid = ? AND metadata_hash = ?")
@@ -431,10 +481,10 @@ export class Publisher {
       }
     }
     const left = (this.db.prepare("SELECT COUNT(*) AS n FROM publish_items WHERE txid = ? AND state = 'queued'").get(txid) as { n: number }).n;
-    if (left === 0) this.setJob(txid, { state: "done" });
+    if (left === 0) this.setJob(txid, { state: "done", intent_hex: null });
   }
 
-  private async post(upload: Upload): Promise<boolean> {
+  private async post(upload: Upload): Promise<PostResult> {
     const url = new URL("publish", this.deps.mediaOrigin);
     const res = await fetch(url, {
       method: "POST",
@@ -444,15 +494,16 @@ export class Publisher {
       signal: AbortSignal.timeout(60_000),
     });
     const body = await readBounded(res, MAX_MANIFEST_BYTES);
-    if (!body) return false;
+    if (!body) return "retry";
     if (!res.ok) {
       this.log(`media service refused ${upload.metadata_hash.slice(0, 12)}: ${res.status} ${Buffer.from(body).toString("utf8").slice(0, 200)}`);
-      return false;
+      // A refusal of the request itself is final; overload and outages are retried.
+      return res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429 ? "permanent" : "retry";
     }
     try {
-      return (JSON.parse(Buffer.from(body).toString("utf8")) as { metadata_hash?: string }).metadata_hash === upload.metadata_hash;
+      return (JSON.parse(Buffer.from(body).toString("utf8")) as { metadata_hash?: string }).metadata_hash === upload.metadata_hash ? "ok" : "retry";
     } catch {
-      return false;
+      return "retry";
     }
   }
 }
@@ -468,7 +519,19 @@ export function registerPublishRoutes(app: FastifyInstance, publisher: Publisher
         return { error: { code: "publish_unavailable", message: "Publishing details is not available right now." } };
       }
       const item = checkItem(req.body ?? {});
-      const r = publisher.enqueue(item);
+      const r = await publisher.enqueue(item);
+      if (r === "unavailable") {
+        reply.code(503);
+        return { error: { code: "publish_unavailable", message: "Publishing details is not available right now." } };
+      }
+      if (r === "not_seen") {
+        reply.code(404);
+        return { error: { code: "not_seen", message: "The network hasn't seen this transaction yet. Try again shortly." } };
+      }
+      if (r === "unbound") {
+        reply.code(400);
+        return { error: { code: "unbound", message: "These details aren't created by this transaction." } };
+      }
       if (r === "full") {
         reply.code(503);
         return { error: { code: "busy", message: "The wallet server is busy. Try again later." } };

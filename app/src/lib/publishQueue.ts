@@ -19,6 +19,8 @@ export interface PublishEntry {
   createdAt: number;
   /** The server has it. */
   handedOver: boolean;
+  /** Its picture went missing on the phone: it can't be handed over. */
+  lost?: boolean;
 }
 
 export interface QueueIo {
@@ -49,7 +51,8 @@ function valid(e: unknown): e is PublishEntry {
     typeof x.manifestHex === 'string' &&
     (x.png === null || (typeof x.png === 'string' && /^[0-9a-f]{64}\.png$/.test(x.png))) &&
     typeof x.createdAt === 'number' &&
-    typeof x.handedOver === 'boolean'
+    typeof x.handedOver === 'boolean' &&
+    (x.lost === undefined || typeof x.lost === 'boolean')
   );
 }
 
@@ -65,16 +68,12 @@ export function makeQueue(io: QueueIo) {
 
   function prune(q: PublishEntry[]): PublishEntry[] {
     const t = io.now();
-    const keep: PublishEntry[] = [];
-    for (const e of q) {
-      const expired = e.handedOver ? t - e.createdAt > KEEP_MS : t - e.createdAt > HANDOVER_WINDOW_MS;
-      if (expired) {
-        if (e.png && !q.some((o) => o !== e && o.png === e.png && !o.handedOver)) io.removePng(e.png);
-        continue;
-      }
-      keep.push(e);
-    }
-    return keep.slice(-MAX_ENTRIES);
+    const live = q.filter((e) => !(e.handedOver || e.lost ? t - e.createdAt > KEEP_MS : t - e.createdAt > HANDOVER_WINDOW_MS));
+    const keep = live.slice(-MAX_ENTRIES);
+    // Pictures no kept entry still needs to hand over.
+    const needed = new Set(keep.filter((e) => !e.handedOver && !e.lost && e.png).map((e) => e.png));
+    for (const e of q) if (e.png && !needed.has(e.png)) io.removePng(e.png);
+    return keep.map((e) => (e.png && !needed.has(e.png) ? { ...e, png: null } : e));
   }
 
   return {
@@ -94,12 +93,12 @@ export function makeQueue(io: QueueIo) {
       if (running) return running;
       running = (async () => {
         let q = prune(read());
-        for (const e of q.filter((x) => !x.handedOver)) {
+        for (const e of q.filter((x) => !x.handedOver && !x.lost)) {
           const item: PublishItem = { txid: e.txid, intentHex: e.intentHex, kind: e.kind, metadataHash: e.metadataHash, manifestHex: e.manifestHex };
           if (e.png) {
             const bytes = await io.readPng(e.png);
             if (!bytes) {
-              q = q.filter((x) => x !== e);
+              e.lost = true;
               continue;
             }
             item.imageHex = toHex(bytes);
@@ -107,13 +106,11 @@ export function makeQueue(io: QueueIo) {
           try {
             await api.publish(item);
             e.handedOver = true;
-            if (e.png && !q.some((o) => o !== e && o.png === e.png && !o.handedOver)) io.removePng(e.png);
-            e.png = null;
           } catch (err) {
             // The server refused these details for good (bad request or a
-            // finished transaction): nothing to retry.
-            if (err instanceof ApiError && (err.status === 400 || err.status === 409)) q = q.filter((x) => x !== e);
-            // Otherwise keep it for the next try.
+            // finished transaction): nothing to retry. Anything else (offline,
+            // busy, the network hasn't seen the transaction yet) is retried.
+            if (err instanceof ApiError && (err.status === 400 || err.status === 409)) e.lost = true;
           }
         }
         io.save(prune(q));

@@ -64,7 +64,7 @@ export default function BurnToken() {
         review,
         itemLabel: label(units),
         verb: `Burn ${label(units)}`,
-        rows: [
+        rows: () => [
           { label: 'Burn', value: label(units) },
           { label: 'Token', value: tokenName(token) },
           { label: 'Token ID', value: shortId(token.assetId), mono: true },

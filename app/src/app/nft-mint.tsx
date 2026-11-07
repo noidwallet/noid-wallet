@@ -87,10 +87,10 @@ export default function MintNft() {
         review,
         itemLabel: nftName,
         verb: 'Mint NFT',
-        rows: [
+        rows: (rv) => [
           { label: 'NFT', value: nftName },
           { label: 'Collection', value: title },
-          { label: 'Number', value: `#${review.firstSerial}` },
+          { label: 'Number', value: `#${rv.firstSerial}` },
           { label: 'Collection ID', value: shortId(collection.collection), mono: true },
           ...(media.image ? [{ label: 'Picture', value: `${media.image.width} x ${media.image.height} PNG` }] : []),
         ],

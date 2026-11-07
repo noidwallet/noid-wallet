@@ -36,6 +36,13 @@ import { WALLET_FEE_ADDRESS, walletFeeFor } from './walletFee';
 export interface Refusal {
   address: string;
   slots: number[];
+  /**
+   * Token, NFT or collection records it spent (not in the NOID coin list). A
+   * burn can spend no NOID at all when its payout covers the fees; its token
+   * reserve record then plays the part of the coins: only one transaction
+   * spending it can ever confirm.
+   */
+  records?: number[];
   at: number;
   /** Chain height the refused transaction was built at. */
   height?: number;
@@ -71,9 +78,9 @@ export function refusalLive(r: Refusal, now: number, height?: number): boolean {
   return height < (Math.floor(r.height / EPOCH_BLOCKS) + 2) * EPOCH_BLOCKS;
 }
 
-export function noteRefused(address: string, slots: number[], height?: number) {
-  if (!slots.length) return;
-  refused.push({ address, slots, at: Date.now(), ...(height !== undefined ? { height } : {}) });
+export function noteRefused(address: string, slots: number[], height?: number, records: number[] = []) {
+  if (!slots.length && !records.length) return;
+  refused.push({ address, slots, at: Date.now(), ...(height !== undefined ? { height } : {}), ...(records.length ? { records } : {}) });
   persist();
 }
 
@@ -110,21 +117,34 @@ export function steerToRefused(address: string, utxos: Utxo[], now = Date.now(),
   if (!live.length) return null;
   const listed = new Map(utxos.map((u) => [u.slotIndex, u.value]));
   const refusedSlots = new Set(live.flatMap((r) => r.slots));
+  if (refusedSlots.size === 0) return null; // only records: nothing to steer among coins
   if ([...refusedSlots].some((s) => !listed.has(s))) return null; // checkRefusals reports it
   const top = Math.max(...[...refusedSlots].map((s) => listed.get(s)!));
   return utxos.filter((u) => !refusedSlots.has(u.slotIndex) && u.value >= top).map((u) => u.slotIndex);
 }
 
 /** Throws unless a new spend from `address` is safe given recent refusals. Exported for tests. */
-export function checkRefusals(address: string, utxos: Utxo[], inputSlots: number[], now = Date.now(), height?: number) {
+export function checkRefusals(
+  address: string,
+  utxos: Utxo[],
+  inputSlots: number[],
+  now = Date.now(),
+  height?: number,
+  /** Records the new transaction spends (token, NFT and collection actions). */
+  recordSlots?: number[],
+) {
   const before = refused.length;
   refused = refused.filter((r) => refusalLive(r, now, height));
   if (refused.length !== before) persist();
   const listed = new Set(utxos.map((u) => u.slotIndex));
   for (const r of refused) {
     if (r.address !== address) continue;
+    const records = r.records ?? [];
+    // A refusal that spent only records can't be repeated by a plain payment.
+    if (!r.slots.length && !recordSlots) continue;
     if (r.slots.some((s) => !listed.has(s))) throw new RefusedButSpent(true);
-    if (!r.slots.some((s) => inputSlots.includes(s))) throw new RefusedButSpent(false);
+    const shares = r.slots.some((s) => inputSlots.includes(s)) || records.some((s) => (recordSlots ?? []).includes(s));
+    if (!shares) throw new RefusedButSpent(false);
   }
 }
 
@@ -137,10 +157,12 @@ export function overrideRefusals(address: string) {
   persist();
 }
 
-export function clearRefusals(address: string, inputSlots: number[]) {
+export function clearRefusals(address: string, inputSlots: number[], recordSlots: number[] = []) {
   // The new payment shares coins with these, so only one of them can ever confirm.
   const before = refused.length;
-  refused = refused.filter((r) => r.address !== address || !r.slots.some((s) => inputSlots.includes(s)));
+  refused = refused.filter(
+    (r) => r.address !== address || !(r.slots.some((s) => inputSlots.includes(s)) || (r.records ?? []).some((s) => recordSlots.includes(s))),
+  );
   if (refused.length !== before) persist();
 }
 

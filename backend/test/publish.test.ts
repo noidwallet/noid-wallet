@@ -7,7 +7,7 @@ import { blake3 } from "@noble/hashes/blake3";
 
 import { openDb } from "../src/db.js";
 import { Indexer } from "../src/indexer.js";
-import { checkItem, Publisher, type ReceiptInput, type Upload } from "../src/publish.js";
+import { checkItem, Publisher, type Bound, type PostResult, type ReceiptInput, type Upload } from "../src/publish.js";
 import { buildServer } from "../src/server.js";
 
 const TXID = "a4".repeat(32);
@@ -65,22 +65,28 @@ test("publish items: the details must match their hash, kind and picture", () =>
     item("nft", "Too big", png(2049, 10)),
     item("collection", "Too big", png(513, 10)),
     { ...item("collection", "Plain", null), imageHex: png(10, 10).toString("hex") },
+    (() => {
+      const bytes = Buffer.from("null\n");
+      return { ...item("collection", "x", null), manifestHex: bytes.toString("hex"), metadataHash: hash("Parano1d/native-metadata/v1\0", bytes) };
+    })(),
   ];
   for (const b of bad) assert.throws(() => checkItem(b), JSON.stringify(Object.keys(b)));
 });
 
-function setup(opts: { tip: number; txHeight: number | null }) {
+function setup(opts: { tip: number; txHeight: number | null; inMempool?: boolean; creates?: Bound[] }) {
   const db = openDb(join(mkdtempSync(join(tmpdir(), "noid-")), "t.sqlite"));
   const state = { ...opts, verified: { merkle_valid: true, canonical: true, confirmed: true } as Record<string, boolean>, block: "b1" as string | null, now: 1_000_000 };
   const calls: string[] = [];
   const posted: Upload[] = [];
   const built: ReceiptInput[] = [];
-  let postOk = true;
-  let bound: { kind: string; metadata_hash: string }[] = [];
+  let post: PostResult = "ok";
+  let bound: Bound[] = [];
+  const creates = { list: opts.creates ?? null as Bound[] | null };
   const rpc = async <T>(method: string, params: unknown[] = []): Promise<T> => {
     calls.push(method);
     if (method === "getChainInfo") return { height: state.tip } as T;
     if (method === "getTx") return (state.txHeight === null ? null : { height: state.txHeight }) as T;
+    if (method === "getMempoolEntry") return ((opts.inMempool ?? true) ? { txid: params[0] } : null) as T;
     if (method === "getBlock") return state.block as T;
     if (method === "getHeaderByHeight") return `h${params[0]}` as T;
     if (method === "verifyReceipt") return state.verified as T;
@@ -93,9 +99,11 @@ function setup(opts: { tip: number; txHeight: number | null }) {
       built.push(input);
       return { receipt_hex: "beef", height: state.txHeight!, bound };
     },
+    // The intent check: what the transaction creates (defaults to what the receipt binds).
+    checkIntent: async (input) => (input.intent_hex === INTENT ? { bound: creates.list ?? bound } : { error: "different transaction" }),
     postPublish: async (u) => {
       posted.push(u);
-      return postOk;
+      return post;
     },
     now: () => state.now,
   });
@@ -107,7 +115,7 @@ function setup(opts: { tip: number; txHeight: number | null }) {
     built,
     publisher,
     setBound: (b: typeof bound) => (bound = b),
-    setPostOk: (v: boolean) => (postOk = v),
+    setPost: (v: PostResult) => (post = v),
   };
 }
 
@@ -115,9 +123,14 @@ test("publishing waits for confirmations, builds the receipt and publishes bound
   const s = setup({ tip: 100, txHeight: null });
   const coll = checkItem(item("collection", "Night Garden", null));
   const stray = checkItem(item("collection", "Not in the receipt", null));
-  assert.equal(s.publisher.enqueue(coll), "queued");
-  assert.equal(s.publisher.enqueue(stray), "queued");
-  assert.equal(s.publisher.enqueue(coll), "queued"); // idempotent
+  // The intent check says the transaction creates both; the receipt binds only one.
+  s.setBound([
+    { kind: "collection", metadata_hash: coll.metadataHash },
+    { kind: "collection", metadata_hash: stray.metadataHash },
+  ]);
+  assert.equal(await s.publisher.enqueue(coll), "queued");
+  assert.equal(await s.publisher.enqueue(stray), "queued");
+  assert.equal(await s.publisher.enqueue(coll), "queued"); // idempotent
   s.setBound([{ kind: "collection", metadata_hash: coll.metadataHash }]);
 
   await s.publisher.step(); // not confirmed yet
@@ -135,24 +148,25 @@ test("publishing waits for confirmations, builds the receipt and publishes bound
   const byHash = Object.fromEntries((st.items as { metadataHash: string; state: string }[]).map((i) => [i.metadataHash, i.state]));
   assert.deepEqual(byHash, { [coll.metadataHash]: "published", [stray.metadataHash]: "unbound" });
   // A finished transaction takes no more items.
-  assert.equal(s.publisher.enqueue(checkItem(item("collection", "Late", null))), "closed");
+  assert.equal(await s.publisher.enqueue(checkItem(item("collection", "Late", null))), "closed");
 });
 
 test("publishing retries a refused upload with backoff, then gives up", async () => {
   const s = setup({ tip: 105, txHeight: 100 });
   const nft = checkItem(item("nft", "Night Garden #1", png(8, 8)));
-  s.publisher.enqueue(nft);
   s.setBound([{ kind: "nft", metadata_hash: nft.metadataHash }]);
-  s.setPostOk(false);
+  await s.publisher.enqueue(nft);
+  s.setPost("retry");
   await s.publisher.step();
   assert.equal(s.posted.length, 1);
   await s.publisher.step(); // backoff: not yet
   assert.equal(s.posted.length, 1);
   for (let i = 0; i < 10; i++) {
-    s.state.now += 7 * 60 * 60 * 1000;
+    s.state.now += 60 * 60 * 1000;
     await s.publisher.step();
   }
-  assert.equal(s.posted.length, 8);
+  // Retried with growing gaps until the 6-hour publishing deadline.
+  assert.ok(s.posted.length > 3 && s.posted.length < 8, String(s.posted.length));
   assert.equal(s.publisher.status(TXID)?.state, "done");
   assert.equal((s.publisher.status(TXID)?.items as { state: string }[])[0]?.state, "failed");
   // Pictures are not kept once an item is final.
@@ -161,16 +175,17 @@ test("publishing retries a refused upload with backoff, then gives up", async ()
 });
 
 test("publishing gives up when the block is gone or the transaction never confirms", async () => {
-  const late = setup({ tip: 200, txHeight: 100 });
-  late.publisher.enqueue(checkItem(item("nft", "N", png(8, 8))));
+  const n = checkItem(item("nft", "N", png(8, 8)));
+  const late = setup({ tip: 200, txHeight: 100, creates: [{ kind: "nft", metadata_hash: n.metadataHash }] });
+  await late.publisher.enqueue(n);
   await late.publisher.step();
   assert.equal(late.publisher.status(TXID)?.state, "too_late");
   assert.equal(late.built.length, 0);
 
-  const never = setup({ tip: 100, txHeight: null });
-  never.publisher.enqueue(checkItem(item("nft", "N", png(8, 8))));
+  const never = setup({ tip: 100, txHeight: null, creates: [{ kind: "nft", metadata_hash: n.metadataHash }] });
+  await never.publisher.enqueue(n);
   await never.publisher.step();
-  never.state.now += 4 * 60 * 60 * 1000;
+  never.state.now += 2 * 60 * 60 * 1000;
   await never.publisher.step();
   assert.equal(never.publisher.status(TXID)?.state, "expired");
   // Kept a week for the phone to read, then removed.
@@ -182,8 +197,8 @@ test("publishing gives up when the block is gone or the transaction never confir
 test("publishing waits while the node doesn't see the receipt as confirmed", async () => {
   const s = setup({ tip: 105, txHeight: 100 });
   const c = checkItem(item("collection", "C", null));
-  s.publisher.enqueue(c);
   s.setBound([{ kind: "collection", metadata_hash: c.metadataHash }]);
+  await s.publisher.enqueue(c);
   s.state.verified = { merkle_valid: true, canonical: false, confirmed: false };
   await s.publisher.step();
   assert.equal(s.posted.length, 0);
@@ -204,16 +219,81 @@ test("publish route: off without the tool, limits per transaction", async () => 
   void status;
   await app.close();
 
-  const s = setup({ tip: 100, txHeight: null });
+  const nfts = Array.from({ length: 21 }, (_, i) => item("nft", `N${i}`, png(8, 8)));
+  const s = setup({ tip: 100, txHeight: null, creates: nfts.map((x) => ({ kind: "nft", metadata_hash: x.metadataHash })) });
   const app2 = await buildServer(s.db, new Indexer(s.db, { pollMs: 1000, log: () => {} }), { trustProxy: false, publisher: s.publisher });
-  const ok = await app2.inject({ method: "POST", url: "/v1/publish", payload: item("nft", "N0", png(8, 8)) });
+  const ok = await app2.inject({ method: "POST", url: "/v1/publish", payload: nfts[0] });
   assert.equal(ok.statusCode, 200);
   assert.equal((ok.json() as { state: string }).state, "waiting");
-  assert.equal((await app2.inject({ method: "POST", url: "/v1/publish", payload: { ...item("nft", "N0", png(8, 8)), metadataHash: "00".repeat(32) } })).statusCode, 400);
-  for (let i = 1; i < 20; i++) assert.equal((await app2.inject({ method: "POST", url: "/v1/publish", payload: item("nft", `N${i}`, png(8, 8)) })).statusCode, 200);
-  assert.equal((await app2.inject({ method: "POST", url: "/v1/publish", payload: item("nft", "N20", png(8, 8)) })).statusCode, 400);
+  assert.equal((await app2.inject({ method: "POST", url: "/v1/publish", payload: { ...nfts[0], metadataHash: "00".repeat(32) } })).statusCode, 400);
+  for (let i = 1; i < 20; i++) assert.equal((await app2.inject({ method: "POST", url: "/v1/publish", payload: nfts[i] })).statusCode, 200);
+  assert.equal((await app2.inject({ method: "POST", url: "/v1/publish", payload: nfts[20] })).statusCode, 400);
   const got = await app2.inject({ method: "GET", url: `/v1/publish/${TXID}` });
   assert.equal((got.json() as { items: unknown[] }).items.length, 20);
   assert.equal((await app2.inject({ method: "GET", url: `/v1/publish/${"00".repeat(32)}` })).statusCode, 404);
   await app2.close();
+});
+
+test("publish intake: only transactions the node has, only items they create, no junk for others' transactions", async () => {
+  const real = checkItem(item("collection", "Real", null));
+  const junk = checkItem(item("collection", "Junk", null));
+  // Not in the mempool or on chain: the phone retries later.
+  const unseen = setup({ tip: 100, txHeight: null, inMempool: false, creates: [{ kind: "collection", metadata_hash: real.metadataHash }] });
+  assert.equal(await unseen.publisher.enqueue(real), "not_seen");
+  assert.equal(unseen.publisher.status(TXID), null);
+
+  const s = setup({ tip: 100, txHeight: null, creates: [{ kind: "collection", metadata_hash: real.metadataHash }] });
+  // Someone else's details for this transaction: refused, before and after the real item.
+  assert.equal(await s.publisher.enqueue(junk), "unbound");
+  assert.equal(s.publisher.status(TXID)?.items.length ?? 0, 0);
+  assert.equal(await s.publisher.enqueue(real), "queued");
+  assert.equal(await s.publisher.enqueue(junk), "unbound");
+  assert.deepEqual(s.publisher.status(TXID)?.items.map((i) => (i as { metadataHash: string }).metadataHash), [real.metadataHash]);
+
+  // An intent that isn't this transaction starts nothing.
+  const other = setup({ tip: 100, txHeight: null, creates: [{ kind: "collection", metadata_hash: real.metadataHash }] });
+  assert.equal(await other.publisher.enqueue({ ...real, intentHex: INTENT + "00" }), "unbound");
+  assert.equal(other.publisher.status(TXID), null);
+});
+
+test("publishing: a permanent refusal by the media service is not retried; publishing has a deadline", async () => {
+  const s = setup({ tip: 105, txHeight: 100 });
+  const a = checkItem(item("nft", "A", png(8, 8)));
+  const b = checkItem(item("nft", "B", png(8, 8)));
+  s.setBound([
+    { kind: "nft", metadata_hash: a.metadataHash },
+    { kind: "nft", metadata_hash: b.metadataHash },
+  ]);
+  await s.publisher.enqueue(a);
+  await s.publisher.enqueue(b);
+  s.setPost("permanent");
+  await s.publisher.step();
+  assert.equal(s.posted.length, 2);
+  s.state.now += 7 * 60 * 60 * 1000;
+  await s.publisher.step();
+  assert.equal(s.posted.length, 2);
+  assert.equal(s.publisher.status(TXID)?.state, "done");
+
+  const slow = setup({ tip: 105, txHeight: 100 });
+  slow.setBound([{ kind: "nft", metadata_hash: a.metadataHash }]);
+  await slow.publisher.enqueue(a);
+  slow.state.verified = { merkle_valid: true, canonical: true, confirmed: false };
+  await slow.publisher.step(); // receipt built, node not yet confirming it
+  assert.equal(slow.publisher.status(TXID)?.state, "publishing");
+  slow.state.now += 7 * 60 * 60 * 1000;
+  await slow.publisher.step();
+  assert.equal(slow.publisher.status(TXID)?.state, "done");
+  assert.equal((slow.publisher.status(TXID)?.items as { state: string }[])[0]?.state, "failed");
+  // Intents and pictures are gone once a job ends.
+  const row = slow.db.prepare("SELECT intent_hex FROM publish_jobs").get() as { intent_hex: string | null };
+  assert.equal(row.intent_hex, null);
+});
+
+test("publish intake: a receipt tool that exits early doesn't crash the server", async () => {
+  const db = openDb(join(mkdtempSync(join(tmpdir(), "noid-")), "t.sqlite"));
+  const rpc = async <T>(method: string): Promise<T> => (method === "getMempoolEntry" ? ({ txid: TXID } as T) : (null as T));
+  const p = new Publisher(db, { rpc, mediaOrigin: "https://media.example/", receiptTool: "/bin/true" });
+  assert.equal(p.enabled, true);
+  const big = { ...checkItem(item("collection", "C", null)), intentHex: INTENT + "00".repeat(600_000) };
+  assert.equal(await p.enqueue(big), "unavailable");
 });

@@ -72,10 +72,10 @@ export default function NewCollection() {
         review,
         itemLabel: name.trim(),
         verb: 'Create collection',
-        rows: [
+        rows: (rv) => [
           { label: 'Collection', value: name.trim() },
           { label: 'Size', value: `Up to ${count.toLocaleString('en-US')} NFT${count === 1 ? '' : 's'}` },
-          { label: 'Collection ID', value: shortId(review.collectionId ?? ''), mono: true },
+          { label: 'Collection ID', value: shortId(rv.collectionId ?? ''), mono: true },
           ...(media.image ? [{ label: 'Picture', value: `${media.image.width} x ${media.image.height} PNG` }] : []),
         ],
         warning: 'The name, picture and size are fixed once the collection is created. Only you can mint NFTs into it.',

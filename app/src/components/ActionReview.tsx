@@ -37,7 +37,8 @@ export interface ActionJob {
   itemLabel: string;
   /** "Create collection", "Mint NFT", "Burn 100 NEMO". */
   verb: string;
-  rows: { label: string; value: string; mono?: boolean }[];
+  /** Review rows, from the phone's own review (rebuilt if a re-plan changes it). */
+  rows: (r: NativeActionReview) => { label: string; value: string; mono?: boolean }[];
   warning?: string;
   publish?: PublishDraft[];
 }
@@ -54,6 +55,7 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
   const [doneTxid, setDoneTxid] = useState<string | null>(null);
   const [unknownTxid, setUnknownTxid] = useState<string | null>(null);
   const [published, setPublished] = useState<PublishStatus | null>(null);
+  const [handedOver, setHandedOver] = useState(false);
   const sendingRef = useRef(false);
   const armed = useArmed(step === 'review' ? job.review : null);
   const r = job.review;
@@ -83,6 +85,8 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
     const poll = async () => {
       try {
         await publishQueue.flush(w.api);
+        const mine = publishQueue.entries().filter((e) => e.txid === txid);
+        if (live) setHandedOver(mine.length > 0 && mine.every((e) => e.handedOver || e.lost));
         const s = await w.api.publishStatus(txid);
         if (live) setPublished(s);
       } catch {
@@ -125,7 +129,7 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
         itemLabel: job.itemLabel,
         knownBlockId,
         onStage: (s) => setStage(s),
-        onBuilt: (built) => {
+        onSent: (built) => {
           if (!job.publish?.length) return;
           try {
             publishQueue.add(
@@ -155,9 +159,14 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
         return;
       }
       if (e instanceof ActionFeeChanged) {
+        const feeChanged = e.review.noidDebit !== job.review.noidDebit;
         setJob({ ...job, review: e.review });
         setRefused(false);
-        setError(`The fees are now ${formatNoid(e.review.noidDebit)} NOID in all. Review and confirm again.`);
+        setError(
+          feeChanged
+            ? `The fees are now ${formatNoid(e.review.noidDebit)} NOID in all. Review and confirm again.`
+            : 'The network moved on while sending, so the collection ID or NFT number changed. Review and confirm again.',
+        );
       } else {
         setRefused(e instanceof RefusedButSpent && e.missing);
         setError((e as Error).message);
@@ -181,9 +190,11 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
       ? null
       : !w.status?.features?.publish
         ? 'Your wallet server can’t publish names and pictures yet, so others will see only the ID for now.'
-        : !published || published.state === 'waiting'
-          ? 'The name and picture are published for everyone once the transaction has a few confirmations.'
-          : published.state === 'done' && published.items.every((i) => i.state === 'published')
+        : !published && !handedOver
+          ? 'Handing the name and picture to your wallet server. Keep NOID open for a minute if you can.'
+          : !published || published.state === 'waiting'
+            ? 'The name and picture are published for everyone once the transaction has a few confirmations.'
+            : published.state === 'done' && published.items.some((i) => i.state === 'published') && published.items.every((i) => i.state !== 'failed')
             ? 'Name and picture published.'
             : published.state === 'publishing'
               ? 'Publishing the name and picture…'
@@ -206,7 +217,7 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
               : 'It takes effect with the next block, usually within a minute.'}
           </Body>
           <Card style={{ alignSelf: 'stretch' }}>
-            {job.rows.slice(0, 3).map((row) => (
+            {job.rows(r).slice(0, 3).map((row) => (
               <KeyValue key={row.label} label={row.label} value={row.value} mono={!!row.mono} />
             ))}
             <KeyValue label="Fees" value={`${formatNoid(r.noidDebit)} NOID`} />
@@ -220,7 +231,7 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
   return (
     <Screen header={{ title: 'Review', back: onBack }} footer={<Button title={job.verb} disabled={!armed} onPress={confirmAndSend} />}>
       <Card>
-        {job.rows.map((row) => (
+        {job.rows(r).map((row) => (
           <KeyValue key={row.label} label={row.label} value={row.value} mono={!!row.mono} />
         ))}
       </Card>

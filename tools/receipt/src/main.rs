@@ -15,11 +15,17 @@
 //! stdin:  {"block_hex", "header_hex", "parent_hex", "txid", "intent_hex"}
 //! stdout: {"receipt_hex", "height", "bound": [{"kind", "metadata_hash", ...}]}
 //!         or {"error": "..."} with exit code 1.
+//!
+//! Check mode, for queueing a phone's details before the block exists:
+//! stdin:  {"mode": "check", "txid", "intent_hex"}
+//! stdout: {"bound": [...]} when the intent is well formed, its logical
+//!         transaction ID is `txid`, and it creates the bound items.
 
 use std::io::Read;
 
 use noid_chain::block::native_assets::{try_compute_logical_txids_at, validate_scheduled_block_page_stream, ScheduledSpendKind};
 use noid_chain::consensus::receipt::{native_receipt_details, summary_from_pages};
+use noid_chain::consensus::wire_limits::MAX_RPC_RECEIPT_BYTES;
 use noid_chain::consensus::{verify_against_header, verify_merkle_inclusion, ParanoidReceipt};
 use noid_chain::{block_id, tx_tree, Block, BlockHeader};
 use noid_tx::native_assets::transition::NativeOperation;
@@ -32,6 +38,14 @@ use serde_json::{json, Value};
 const NATIVE_RECEIPT_MAGIC: &[u8; 4] = b"NAR1";
 const RECEIPT_CONSTRUCTION_MARKER: u8 = 0x02;
 const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckInput {
+    mode: String,
+    txid: String,
+    intent_hex: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,15 +114,27 @@ fn build(input: &Input) -> Result<Value, String> {
         claimed_height: block.header.height,
         summary: summary_from_pages(&intent.pages, block.header.height, block.header.timestamp),
     };
+    if receipt.to_bytes().len() > MAX_RPC_RECEIPT_BYTES {
+        return Err("the receipt is larger than nodes accept".into());
+    }
     let details = native_receipt_details(&receipt).ok_or("noid_chain rejected the receipt")?;
     if !verify_merkle_inclusion(&receipt) || !verify_against_header(&receipt, &header) {
         return Err("the receipt does not verify against the header".into());
     }
+    let bound = bound_items(details.operation, details.outputs.iter().map(|c| c.opening));
+    Ok(json!({
+        "receipt_hex": hex::encode(receipt.to_bytes()),
+        "height": block.header.height,
+        "authority": details.authority.to_bech32(),
+        "bound": bound,
+    }))
+}
 
-    // What the receipt binds, for matching publications.
+/// The collections and NFTs an action creates: what may be published for it.
+fn bound_items(operation: NativeOperation, outputs: impl Iterator<Item = Option<NativeOpening>>) -> Vec<Value> {
     let mut bound = Vec::new();
-    for claim in &details.outputs {
-        match (details.operation, claim.opening) {
+    for opening in outputs {
+        match (operation, opening) {
             (NativeOperation::CreateCollection { .. }, Some(NativeOpening::NftCollection(c))) if c.issued_items == 0 => {
                 bound.push(json!({"kind": "collection", "metadata_hash": hex::encode(c.metadata), "collection_id": hex::encode(c.collection.0), "creator": c.creator.to_bech32()}));
             }
@@ -118,12 +144,24 @@ fn build(input: &Input) -> Result<Value, String> {
             _ => {}
         }
     }
-    Ok(json!({
-        "receipt_hex": hex::encode(receipt.to_bytes()),
-        "height": block.header.height,
-        "authority": details.authority.to_bech32(),
-        "bound": bound,
-    }))
+    bound
+}
+
+/// Check mode: the phone's intent is well formed, is the transaction `txid`
+/// and creates the listed items. Its proof is not checked here (the node
+/// did that on submission); only a confirmed transaction is ever published.
+fn check(input: &CheckInput) -> Result<Value, String> {
+    if input.mode != "check" {
+        return Err("unknown mode".into());
+    }
+    let txid: [u8; 32] = hexbytes(&input.txid, "txid")?.try_into().map_err(|_| "txid: length".to_string())?;
+    let intent = NativeIntent::from_bytes(&hexbytes(&input.intent_hex, "intent")?).map_err(|e| format!("intent: {e}"))?;
+    let facts = intent.validate_structure().map_err(|e| format!("intent: {e}"))?;
+    if facts.logical_txid.0 != txid {
+        return Err("the intent is a different transaction".into());
+    }
+    let bound = bound_items(facts.operation, intent.output_openings.iter().copied());
+    Ok(json!({ "authority": facts.authority.to_bech32(), "bound": bound }))
 }
 
 fn main() {
@@ -133,8 +171,13 @@ fn main() {
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())
         .and_then(|n| if n as u64 > MAX_INPUT_BYTES { Err("input too large".into()) } else { Ok(()) })
-        .and_then(|_| serde_json::from_str::<Input>(&text).map_err(|e| format!("input: {e}")))
-        .and_then(|input| build(&input));
+        .and_then(|_| {
+            if serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("mode").cloned()).is_some() {
+                serde_json::from_str::<CheckInput>(&text).map_err(|e| format!("input: {e}")).and_then(|i| check(&i))
+            } else {
+                serde_json::from_str::<Input>(&text).map_err(|e| format!("input: {e}")).and_then(|input| build(&input))
+            }
+        });
     match result {
         Ok(v) => println!("{v}"),
         Err(e) => {
@@ -151,6 +194,21 @@ mod tests {
     fn result_hex(dir: &str, name: &str) -> String {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/{name}")).unwrap()).unwrap();
         v["result"].as_str().unwrap().to_string()
+    }
+
+    /// Check mode on real planner plans (PLAN_FILE=collection or mint plan).
+    #[test]
+    #[ignore]
+    fn check_mode_on_a_real_plan() {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("PLAN_FILE").unwrap()).unwrap()).unwrap();
+        let intent_hex = v["result"]["unsigned_intent_hex"].as_str().unwrap().to_string();
+        let intent = NativeIntent::from_bytes(&hex::decode(&intent_hex).unwrap()).unwrap();
+        let txid = hex::encode(intent.validate_structure().unwrap().logical_txid.0);
+        let out = check(&CheckInput { mode: "check".into(), txid: txid.clone(), intent_hex: intent_hex.clone() }).unwrap();
+        println!("{out}");
+        assert!(!out["bound"].as_array().unwrap().is_empty());
+        let wrong = check(&CheckInput { mode: "check".into(), txid: "00".repeat(32), intent_hex });
+        assert!(wrong.is_err());
     }
 
     /// Real block from mainnet (BLOCK_DIR with block.json, header.json,

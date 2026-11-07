@@ -3,7 +3,9 @@
 // transaction, and shown on every review screen before you confirm.
 //
 // It applies to sends (including paying a request) and to new gift cards.
-// Receiving, claiming a gift, taking a gift back and combining coins are free.
+// Token and NFT sends, NFT collections, minting and token burns have flat
+// fees (below). Receiving, claiming a gift, taking a gift back and combining
+// coins are free.
 //
 // The address and the rates are part of the signed app on purpose: the wallet
 // server can't change them, so a hacked server can't redirect anyone's fee.

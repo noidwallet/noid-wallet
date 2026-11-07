@@ -38,7 +38,9 @@ export const publishQueue = makeQueue({
 export function keepPicture(sourceUri: string, imageHash: string): string {
   const name = `${imageHash}.png`;
   const target = new File(dir(), name);
-  if (!target.exists) new File(sourceUri).copySync(target);
+  const source = new File(sourceUri);
+  if (!target.exists) source.moveSync(target);
+  else if (source.exists) source.delete();
   return name;
 }
 

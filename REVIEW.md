@@ -282,17 +282,27 @@ The phone verifies the server's chain of block headers itself.
   official wallet (same pinned `image` crate, same limits and hash domains).
   The public media service (`tradedata.parano1d.org`) only stores details
   with a receipt of a confirmed transaction that created them, and the node
-  serves no receipts to clients and full blocks for about 42 blocks. So right
-  after building, the phone hands the server its intent and the details
-  (`app/src/lib/publishQueue.ts`, retried for 40 minutes). After two
-  confirmations the server fetches the block and builds the receipt with
-  `tools/receipt` (noid_chain's own builder logic: canonical pages and Merkle
-  path from the block, openings from the phone's intent, whose pages must
-  equal the block's), checks it with `noid_chain`'s receipt checks and its
-  node's `verifyReceipt`, and publishes only the items the receipt binds
-  (`backend/src/publish.ts`). The media service and every wallet check
-  everything again. Bounded: 20 items and 4 intents per transaction, 300 MB
-  of queued pictures in all, pictures deleted once final.
+  serves no receipts to clients and full blocks for about 42 blocks. So once
+  the network has the transaction (or may have it, after a lost reply), the
+  phone hands the server its intent and the details
+  (`app/src/lib/publishQueue.ts`, retried for 40 minutes). The server queues
+  an item only if its node has the transaction (mempool or chain) and
+  `tools/receipt` in check mode confirms the intent is exactly that
+  transaction and creates exactly that item, so junk can't be queued for
+  someone else's transaction. After two confirmations it fetches the block
+  and builds the receipt (noid_chain's own builder logic: canonical pages and
+  Merkle path from the block, openings from the phone's intent, whose pages
+  must equal the block's; the official 128 KiB receipt limit), checks it with
+  `noid_chain`'s receipt checks and its node's `verifyReceipt`, and publishes
+  only the items the receipt binds (`backend/src/publish.ts`). The media
+  service and every wallet check everything again. Bounded: 500 active
+  transactions, 20 items each, 300 MB of queued pictures, details and intents
+  in all; intents and pictures deleted when a job ends; permanent refusals by
+  the media service are not retried; publishing gives up after 6 hours.
+- Refusals: a burn whose payout covers the fees can spend no NOID. Its token
+  records (the reserve) are remembered with a refusal, so a retry after a
+  refused burn must spend the same reserve record: only one of the two can
+  ever confirm (`app/src/lib/send.ts`).
 - Review questions: anything a consensus-valid collection, mint or burn plan
   could still do that the review does not show? Is building native receipts
   from the client's intent (as the official web wallet's receipt endpoint
