@@ -26,7 +26,8 @@ export interface PublishEntry {
 export interface QueueIo {
   load(): unknown[];
   save(q: PublishEntry[]): void;
-  readPng(name: string): Promise<Uint8Array | null>;
+  /** The picture as base64, or null when it is gone. */
+  readPng(name: string): Promise<string | null>;
   removePng(name: string): void;
   now(): number;
 }
@@ -54,12 +55,6 @@ function valid(e: unknown): e is PublishEntry {
     typeof x.handedOver === 'boolean' &&
     (x.lost === undefined || typeof x.lost === 'boolean')
   );
-}
-
-function toHex(bytes: Uint8Array): string {
-  let s = '';
-  for (const b of bytes) s += b.toString(16).padStart(2, '0');
-  return s;
 }
 
 export function makeQueue(io: QueueIo) {
@@ -96,12 +91,12 @@ export function makeQueue(io: QueueIo) {
         for (const e of q.filter((x) => !x.handedOver && !x.lost)) {
           const item: PublishItem = { txid: e.txid, intentHex: e.intentHex, kind: e.kind, metadataHash: e.metadataHash, manifestHex: e.manifestHex };
           if (e.png) {
-            const bytes = await io.readPng(e.png);
-            if (!bytes) {
+            const picture = await io.readPng(e.png);
+            if (!picture) {
               e.lost = true;
               continue;
             }
-            item.imageHex = toHex(bytes);
+            item.imageBase64 = picture;
           }
           try {
             await api.publish(item);

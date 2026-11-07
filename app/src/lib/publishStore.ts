@@ -18,7 +18,7 @@ export const publishQueue = makeQueue({
   async readPng(name) {
     try {
       const f = new File(dir(), name);
-      return f.exists ? await f.bytes() : null;
+      return f.exists ? await f.base64() : null;
     } catch {
       return null;
     }

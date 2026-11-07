@@ -12,7 +12,7 @@ const PNG = `${'ee'.repeat(32)}.png`;
 function setup(opts: { fail?: (ApiError | Error)[] } = {}) {
   let saved: unknown[] = [];
   let now = 1_000_000;
-  const files = new Map<string, Uint8Array>([[PNG, new Uint8Array([0x89, 0x50, 0x4e, 0x47])]]);
+  const files = new Map<string, string>([[PNG, 'iVBORw==']]);
   const sent: PublishItem[] = [];
   const q = makeQueue({
     load: () => JSON.parse(JSON.stringify(saved)),
@@ -32,7 +32,7 @@ function setup(opts: { fail?: (ApiError | Error)[] } = {}) {
   return { q, api, sent, files, advance: (ms: number) => (now += ms), saved: () => saved as PublishEntry[] };
 }
 
-test('queue: hands over each item once, with its picture as hex, then drops the picture', async () => {
+test('queue: hands over each item once, with its picture as base64, then drops the picture', async () => {
   const s = setup();
   s.q.add([
     { txid: TX, intentHex: '4e4f49444e543231', kind: 'nft', metadataHash: H1, manifestHex: '7b7d0a', png: PNG },
@@ -40,7 +40,7 @@ test('queue: hands over each item once, with its picture as hex, then drops the 
   ]);
   assert.equal(s.q.entries().length, 1);
   await s.q.flush(s.api);
-  assert.deepEqual(s.sent, [{ txid: TX, intentHex: '4e4f49444e543231', kind: 'nft', metadataHash: H1, manifestHex: '7b7d0a', imageHex: '89504e47' }]);
+  assert.deepEqual(s.sent, [{ txid: TX, intentHex: '4e4f49444e543231', kind: 'nft', metadataHash: H1, manifestHex: '7b7d0a', imageBase64: 'iVBORw==' }]);
   assert.equal(s.files.has(PNG), false);
   await s.q.flush(s.api);
   assert.equal(s.sent.length, 1);

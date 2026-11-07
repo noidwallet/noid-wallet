@@ -121,6 +121,8 @@ type Body = {
   kind?: unknown;
   metadataHash?: unknown;
   manifestHex?: unknown;
+  /** The picture, base64 (phones from 1.3.0) or hex. */
+  imageBase64?: unknown;
   imageHex?: unknown;
 };
 
@@ -144,6 +146,16 @@ function hexBytes(v: unknown, max: number, what: string): Buffer {
     throw badRequest(`${what} is not valid.`);
   }
   return Buffer.from(v, "hex");
+}
+
+/** Strict canonical base64 (what the phone sends: a third smaller than hex). */
+function base64Bytes(v: unknown, max: number, what: string): Buffer {
+  if (typeof v !== "string" || v.length === 0 || v.length % 4 !== 0 || v.length > 4 * Math.ceil(max / 3) || !/^[A-Za-z0-9+/]+={0,2}$/.test(v)) {
+    throw badRequest(`${what} is not valid.`);
+  }
+  const bytes = Buffer.from(v, "base64");
+  if (bytes.length === 0 || bytes.length > max || bytes.toString("base64") !== v) throw badRequest(`${what} is not valid.`);
+  return bytes;
 }
 
 /** PNG signature then IHDR width and height. */
@@ -187,8 +199,10 @@ export function checkItem(body: Body): CheckedItem {
   if (parsed.image !== undefined && (!parsed.image || typeof parsed.image !== "object")) throw badRequest("The details could not be read.");
   if (parsed.schema !== 1 || parsed.kind !== body.kind) throw badRequest("The details are for a different kind of asset.");
   let image: Buffer | null = null;
+  const given = (body.imageBase64 ?? null) !== null || (body.imageHex ?? null) !== null;
+  if ((body.imageBase64 ?? null) !== null && (body.imageHex ?? null) !== null) throw badRequest("Send the picture once.");
   if (parsed.image) {
-    image = hexBytes(body.imageHex, MAX_IMAGE_BYTES, "The picture");
+    image = (body.imageBase64 ?? null) !== null ? base64Bytes(body.imageBase64, MAX_IMAGE_BYTES, "The picture") : hexBytes(body.imageHex, MAX_IMAGE_BYTES, "The picture");
     const size = pngSize(image);
     const limit = body.kind === "nft" ? 2048 : 512;
     if (
@@ -207,7 +221,7 @@ export function checkItem(body: Body): CheckedItem {
     }
   } else if (body.kind === "nft") {
     throw badRequest("An NFT needs a picture.");
-  } else if (body.imageHex !== undefined && body.imageHex !== null) {
+  } else if (given) {
     throw badRequest("The details have no picture.");
   }
   return { txid: body.txid, intentHex, kind: body.kind, metadataHash: body.metadataHash, manifest, image };

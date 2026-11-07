@@ -11,7 +11,7 @@ import { TokenRow } from '@/components/AssetRows';
 import { NftThumb } from '@/components/AssetSheet';
 import { NoidMark } from '@/components/SendPickers';
 import { HistoryRow, makeFiatOf, makeNameOf, PendingRow } from '@/components/TxRow';
-import { Banner, Button, EmptyState, IconAction, IconButton, Link, ListRow, Skeleton, toast } from '@/components/ui';
+import { Avatar, Banner, Button, EmptyState, IconAction, IconButton, Link, ListRow, Skeleton, toast } from '@/components/ui';
 import { formatNoid, shortAddress } from '@/lib/amount';
 import Constants from 'expo-constants';
 import { UPDATE_URL, updateNotice } from '@/lib/appVersion';
@@ -518,6 +518,27 @@ export default function Home() {
               />
             ) : null}
           </View>
+        ) : null}
+
+        {/* NFT collections: create one, or mint into yours */}
+        {w.status?.features?.nativeActions && held ? (
+          held.myCollections.length > 0 ? (
+            <ListRow
+              leading={<Avatar icon="image" />}
+              title="Your NFT collections"
+              subtitle={`${held.myCollections.length} collection${held.myCollections.length === 1 ? '' : 's'} · mint NFTs`}
+              onPress={() => go('/assets')}
+              chevron
+            />
+          ) : (
+            <ListRow
+              leading={<Avatar icon="plus" />}
+              title="Create an NFT collection"
+              subtitle="Your own collection, then mint NFTs into it"
+              onPress={() => go('/collection-new')}
+              chevron
+            />
+          )
         ) : null}
 
         {/* Activity */}

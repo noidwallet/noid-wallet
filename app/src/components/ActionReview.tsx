@@ -191,9 +191,9 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
       : !w.status?.features?.publish
         ? 'Your wallet server can’t publish names and pictures yet, so others will see only the ID for now.'
         : !published && !handedOver
-          ? 'Handing the name and picture to your wallet server. Keep NOID open for a minute if you can.'
+          ? 'Handing the name and picture to your wallet server. Keep NOID open until this message changes (it can take a minute or two).'
           : !published || published.state === 'waiting'
-            ? 'The name and picture are published for everyone once the transaction has a few confirmations.'
+            ? 'Handed over. The name and picture are published for everyone once the transaction has a few confirmations, even if you close NOID.'
             : published.state === 'done' && published.items.some((i) => i.state === 'published') && published.items.every((i) => i.state !== 'failed')
             ? 'Name and picture published.'
             : published.state === 'publishing'

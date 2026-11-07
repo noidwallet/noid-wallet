@@ -187,7 +187,8 @@ export interface PublishItem {
   kind: 'collection' | 'nft';
   metadataHash: string;
   manifestHex: string;
-  imageHex?: string;
+  /** The prepared PNG, base64: a third smaller to upload than hex. */
+  imageBase64?: string;
 }
 
 export interface PublishStatus {
@@ -418,7 +419,8 @@ export function createApi(baseUrl: string, _installId = '') {
     },
     /** Hand the server a new collection's or NFT's details to publish after confirmation. */
     publish: async (item: PublishItem) => {
-      const r = await request<PublishStatus>('/v1/publish', { method: 'POST', body: JSON.stringify(item) }, 60_000);
+      // Up to 4 MB of picture: give slow connections time.
+      const r = await request<PublishStatus>('/v1/publish', { method: 'POST', body: JSON.stringify(item) }, 120_000);
       return check(r, isPublishStatus(r, item.txid));
     },
     publishStatus: async (txid: string) => {

@@ -51,6 +51,12 @@ function item(kind: "collection" | "nft", name: string, image: Buffer | null, ov
 test("publish items: the details must match their hash, kind and picture", () => {
   const nft = item("nft", "Night Garden #1", png(64, 64));
   assert.equal(checkItem(nft).kind, "nft");
+  // The same picture as base64 (what phones send) gives the same bytes.
+  const b64 = { ...nft, imageHex: undefined, imageBase64: Buffer.from(nft.imageHex!, "hex").toString("base64") };
+  assert.deepEqual(checkItem(b64).image, checkItem(nft).image);
+  assert.throws(() => checkItem({ ...b64, imageBase64: b64.imageBase64 + "=" }));
+  assert.throws(() => checkItem({ ...b64, imageBase64: "!!!!" }));
+  assert.throws(() => checkItem({ ...b64, imageHex: nft.imageHex }));
   checkItem(item("collection", "Night Garden", null));
   checkItem(item("collection", "Night Garden", png(512, 100)));
   const bad: Record<string, unknown>[] = [
