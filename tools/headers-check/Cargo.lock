@@ -371,6 +371,7 @@ dependencies = [
  "noid_chain",
  "noid_mobile_core",
  "noid_poseidon2b",
+ "noid_tx",
  "rand",
  "serde_json",
 ]
@@ -763,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "noid_mobile_core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "gif",
