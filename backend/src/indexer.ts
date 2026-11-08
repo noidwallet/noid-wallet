@@ -54,9 +54,14 @@ export function classify(tx: BlockTx, feeAddresses: ReadonlySet<string> = new Se
     // (NOID 1.3), each with a wallet fee output: the sender's row shows the
     // NOID that left (network fee plus any plain outputs to others), not its
     // own change. A burn can pay back more than it costs: never below zero.
+    // The node's input sum also counts native inputs: a burn spends the
+    // token's reserve record, which holds real NOID, and puts the rest back in
+    // a native output. So the native outputs come off too: what is left is the
+    // plain NOID in minus the sender's plain NOID out.
     let spent = 0;
     try {
-      spent = Number(BigInt(tx.input_sum_micronoid) - BigInt(received.get(sender) ?? 0));
+      const nativeOut = tx.outputs.filter((o) => o.native).reduce((s, o) => s + BigInt(o.amount_micronoid), 0n);
+      spent = Number(BigInt(tx.input_sum_micronoid) - nativeOut - BigInt(received.get(sender) ?? 0));
     } catch {
       spent = tx.fee_micronoid;
     }

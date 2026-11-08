@@ -55,7 +55,8 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
   const [doneTxid, setDoneTxid] = useState<string | null>(null);
   const [unknownTxid, setUnknownTxid] = useState<string | null>(null);
   const [published, setPublished] = useState<PublishStatus | null>(null);
-  const [handedOver, setHandedOver] = useState(false);
+  /** pending: some details still to hand over; all: every one handed over; lost: any refused or missing. */
+  const [handover, setHandover] = useState<'pending' | 'all' | 'lost'>('pending');
   const sendingRef = useRef(false);
   const armed = useArmed(step === 'review' ? job.review : null);
   const r = job.review;
@@ -86,7 +87,11 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
       try {
         await publishQueue.flush(w.api);
         const mine = publishQueue.entries().filter((e) => e.txid === txid);
-        if (live) setHandedOver(mine.length > 0 && mine.every((e) => e.handedOver || e.lost));
+        if (live) {
+          setHandover(
+            mine.some((e) => e.lost) ? 'lost' : mine.length > 0 && mine.every((e) => e.handedOver) ? 'all' : 'pending',
+          );
+        }
         const s = await w.api.publishStatus(txid);
         if (live) setPublished(s);
       } catch {
@@ -190,7 +195,9 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
       ? null
       : !w.status?.features?.publish
         ? 'Your wallet server can’t publish names and pictures yet, so others will see only the ID for now.'
-        : !published && !handedOver
+        : handover === 'lost'
+          ? 'Some of the name and picture details could not be handed over. The collection or NFT itself is fine and shows its ID.'
+          : handover === 'pending'
           ? 'Handing the name and picture to your wallet server. Keep NOID open until this message changes (it can take a minute or two).'
           : !published || published.state === 'waiting'
             ? 'Handed over. The name and picture are published for everyone once the transaction has a few confirmations, even if you close NOID.'

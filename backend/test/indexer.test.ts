@@ -175,8 +175,46 @@ test("collections, mints and burns: the sender sees what they paid, not their ch
   // The real NOID Test collection and mint: 4.2857 NOID in, fees out.
   assert.deepEqual(run("create_collection", 4_223_500, 12_200, 50_000), { address: A, direction: "contract", amount: 62_200, fee: 12_200, walletFee: 50_000, counterparty: null });
   assert.equal(run("mint_nft", 4_262_700, 13_000, 10_000)?.amount, 23_000);
-  // A burn whose payout is bigger than its fees: nothing shown as leaving.
+  // Change above the plain NOID in (no reserve in this fixture): never below zero.
   assert.equal(run("burn_token", 4_400_000, 10_600, 5_000)?.amount, 0);
+});
+
+test("a burn's history leaves out the token reserve it spends and returns", () => {
+  const FEE = "o155fsn6m5au9ardteuw0qc77agzzp6a99c8j5k60qumdwus5ajwesf9magf";
+  // 1 NOID plain in, a 1,000 NOID reserve in; 2 NOID paid back: reserve 998 out.
+  const row = classify(
+    tx({
+      input_owner: A,
+      fee_micronoid: 10_600,
+      input_sum_micronoid: String(1_000_000 + 1_000_000_000),
+      native: { operation: "burn_token", token_outputs: [], nft_outputs: [] },
+      outputs: [
+        { slot_index: 1, amount_micronoid: 998_000_000, owner: "o1reserveroot", native: true },
+        { slot_index: 2, amount_micronoid: 1_000_000 + 2_000_000 - 10_600 - 5_000, owner: A },
+        { slot_index: 3, amount_micronoid: 5_000, owner: FEE },
+      ],
+    }),
+    new Set([FEE]),
+  ).find((r) => r.address === A);
+  // What left: the network fee and the wallet fee, never the reserve (the
+  // payout comes back as the sender's own change).
+  assert.equal(row?.amount, 15_600);
+  // A small burn shows the same: its fees.
+  const small = classify(
+    tx({
+      input_owner: A,
+      fee_micronoid: 10_600,
+      input_sum_micronoid: String(1_000_000 + 1_000_000_000),
+      native: { operation: "burn_token", token_outputs: [], nft_outputs: [] },
+      outputs: [
+        { slot_index: 1, amount_micronoid: 999_999_000, owner: "o1reserveroot", native: true },
+        { slot_index: 2, amount_micronoid: 1_000_000 + 1_000 - 10_600 - 5_000, owner: A },
+        { slot_index: 3, amount_micronoid: 5_000, owner: FEE },
+      ],
+    }),
+    new Set([FEE]),
+  ).find((r) => r.address === A);
+  assert.equal(small?.amount, 15_600);
 });
 
 test("token and NFT arrivals: the recipient and what they got, never the sender's change", () => {
