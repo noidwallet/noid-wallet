@@ -196,7 +196,7 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
       : !w.status?.features?.publish
         ? 'Your wallet server can’t publish names and pictures yet, so others will see only the ID for now.'
         : handover === 'lost'
-          ? 'Some of the name and picture details could not be handed over. The collection or NFT itself is fine and shows its ID.'
+          ? 'The name and picture could not all be handed over, so some may not show for others. The collection or NFT itself is fine and shows its ID.'
           : handover === 'pending'
           ? 'Handing the name and picture to your wallet server. Keep NOID open until this message changes (it can take a minute or two).'
           : !published || published.state === 'waiting'
