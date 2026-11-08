@@ -349,13 +349,16 @@ fn dispatch(method: &str, json: &str) -> Result<Value, Error> {
                 png_out: Option<String>,
             }
             let a: A = args(json)?;
+            // Read from and write to the app's own cache only.
+            let image_path = a.image_path.as_deref().map(app_cache_path).transpose()?;
+            let png_out = a.png_out.as_deref().map(app_cache_path).transpose()?;
             let media = crate::media::prepare_media(
                 a.kind,
                 &a.name,
                 &a.description,
                 a.website.as_deref(),
-                a.image_path.as_deref().map(std::path::Path::new),
-                a.png_out.as_deref().map(std::path::Path::new),
+                image_path.as_deref(),
+                png_out.as_deref(),
             )?;
             Ok(serde_json::to_value(media).unwrap())
         }
@@ -577,6 +580,14 @@ mod tests {
         }
         let out: Value = serde_json::from_str(&call("photoKey", r#"{"path":"/etc/hostname"}"#)).unwrap();
         assert!(out["error"]["message"].as_str().unwrap().contains("own cache"));
+        // New collection and NFT pictures: read and written in the cache only.
+        for args in [
+            r#"{"kind":"nft","name":"A","imagePath":"/etc/hostname","pngOut":"/data/user/0/x/cache/p.png"}"#,
+            r#"{"kind":"nft","name":"A","imagePath":"/data/user/0/x/cache/a.jpg","pngOut":"/data/user/0/x/files/SecureStore/p.png"}"#,
+        ] {
+            let out: Value = serde_json::from_str(&call("prepareAssetMedia", args)).unwrap();
+            assert!(out["error"]["message"].as_str().unwrap().contains("own cache"), "{out}");
+        }
     }
 
     #[test]

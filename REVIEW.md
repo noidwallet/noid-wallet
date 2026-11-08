@@ -1,4 +1,4 @@
-# Security review brief: NOID wallet (main branch, 1.3.0 released Nov 8, 2026)
+# Security review brief: NOID wallet (main branch, 1.3.1 in preparation; 1.3.0 released Nov 8, 2026)
 
 NOID is an Android wallet for Parano1d. Keys stay on the phone; the phone
 builds and proves every transaction itself (the official GKR authorization
@@ -85,7 +85,12 @@ fees, or withhold transactions; it can't spend. Defences in
   still be mined (saved on disk; server heights can only extend it), so a
   server that secretly relays a "refused" payment can't make two confirm
   (`checkRefusals`). The next plan is steered to start from a refused coin
-  (`steerToRefused`). Only when the refused coins have vanished can the user
+  (`steerToRefused`). A coin is compared by slot and creation ID together
+  (1.3.1): a spent coin's slot can later hold a new coin, but every coin gets
+  a fresh creation ID and a spend is bound to the exact one (noid_chain
+  `state.rs`), so a coin paid into the slot of a refused one never counts as
+  it. Records spent by collections, mints and burns are compared the same
+  way (a token or NFT send always spends NOID coins as well). Only when the refused coins have vanished can the user
   override, after checking Activity. Known gap: the guard covers 12 h or the
   server's reported height, so if blocks slowed to over ~2.5 min on average a
   hidden refused payment could still confirm after it lapses.
@@ -125,10 +130,12 @@ refusal as definite and frees its coins. Native-finance transactions (tokens,
 DEX, NFTs) show in history as contract activity; their commitment-owned slots
 are not anyone's plain NOID.
 
-## Tokens and NFTs (view only)
+## Tokens and NFTs: showing what the wallet holds
 
-NOID shows the Parano1d v2.1 tokens and NFTs held by the wallet's address. It
-cannot send or trade them yet.
+NOID shows the Parano1d v2.1 tokens and NFTs held by the wallet's address.
+Sending them is covered in "Token and NFT sends (1.2)", and creating
+collections, minting and burning in "NFT collections, minting and token burns
+(1.3)". NOID does not trade them.
 
 - `backend/src/assets.ts` pages through the node's `getNativeHoldings` and
   `getNativeMarket` (read-only, added to the allow list in `rpc.ts`) and
@@ -146,8 +153,8 @@ cannot send or trade them yet.
   garbled, foreign or mismatched data, and a media service that serves the
   wrong file, but a deliberately dishonest wallet server could still show
   tokens that are not there, leave some out, or present a made-up
-  definition (and so a different name) for a token. Nothing is sent or
-  signed from these screens. State proofs come with verified headers.
+  definition (and so a different name) for a token. Showing holdings sends
+  and signs nothing. State proofs come with verified headers.
 - Tickers are not unique; the token screen says so and shows the token ID.
 
 ## Chain check on the phone (1.2, phase 1)

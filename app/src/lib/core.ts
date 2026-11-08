@@ -233,6 +233,8 @@ export interface BuiltNativeSend {
   txid: string;
   noidInputs: { slotIndex: number; creationId: string }[];
   recordInputSlots: number[];
+  /** The same records with their creation IDs. */
+  recordInputs: { slotIndex: number; creationId: string }[];
   outputSlots: number[];
   proveMs: number;
 }
@@ -279,6 +281,8 @@ export interface BuiltNativeAction {
   txid: string;
   noidInputs: { slotIndex: number; creationId: string }[];
   recordInputSlots: number[];
+  /** The same records with their creation IDs. */
+  recordInputs: { slotIndex: number; creationId: string }[];
   outputSlots: number[];
   proveMs: number;
 }

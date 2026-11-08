@@ -204,13 +204,19 @@ export class PriceFeed {
       const got = await this.fetchUsd();
       let usd = got.usd;
       const last = this.cached?.usd ?? null;
-      if (last !== null && Math.abs(usd - last) / last > MAX_JUMP) {
+      let held = false;
+      // A price too old to serve is no anchor: take the new one as it is.
+      const anchored = last !== null && this.now() - this.cached!.updatedAt < this.maxStaleMs;
+      if (anchored && Math.abs(usd - last!) / last! > MAX_JUMP) {
         // One odd trade on a thin market should not move every wallet's display:
         // accept a big jump only when the next fetch confirms it.
         const confirmed = this.suspect !== null && Math.abs(usd - this.suspect) / this.suspect <= 0.1;
         if (!confirmed) {
           this.suspect = usd;
           usd = last;
+          held = true;
+          // Ask again after the usual wait, not on every request meanwhile.
+          this.retryAfter = this.now() + this.ttlMs;
         } else this.suspect = null;
       } else this.suspect = null;
       const rates = await this.rates();
@@ -220,8 +226,10 @@ export class PriceFeed {
         usd,
         ngn: ngn !== null && Number.isFinite(ngn) && ngn > 0 ? ngn : null,
         rates,
-        source: got.source,
-        updatedAt: this.now(),
+        source: held ? this.cached!.source : got.source,
+        // A held price keeps its old time: it is not news, and it must expire
+        // (maxStale) if the market really moved and no fetch confirms it.
+        updatedAt: held ? this.cached!.updatedAt : this.now(),
       };
       return this.cached;
     } catch (e) {

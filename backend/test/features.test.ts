@@ -56,7 +56,13 @@ test("price feed caches, serves stale while refreshing, rejects one-off jumps", 
   now += 3 * 60_000;
   await feed.get();
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal((await feed.get())?.usd, 0.02);
+  const heldPrice = await feed.get();
+  assert.equal(heldPrice?.usd, 0.02);
+  assert.equal(heldPrice?.updatedAt, 1_000_000, "a held price keeps its old time, so it can expire");
+  const heldCalls = calls;
+  await feed.get();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls, heldCalls, "no new fetch on every request while held");
   now += 3 * 60_000;
   await feed.get();
   await new Promise((r) => setTimeout(r, 10));

@@ -4,6 +4,11 @@
 {
 	servers {
 		protocols h1 h2
+		# A request body (a publish upload is up to about 9 MB) must arrive
+		# within 2 minutes, so a slow trickle can't tie up the API.
+		timeouts {
+			read_body 2m
+		}
 	}
 	# Error and redirect logs would otherwise record client IPs next to the
 	# address a phone asked about (e.g. /v1/address/o1.../utxos) in the journal.
@@ -47,6 +52,11 @@ noidusa.com, www.noidusa.com {
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		-Server
 	}
+	# Pages, scripts and styles: browsers check for a newer copy each time (a
+	# quick 304 when unchanged), so after a release the download page shows the
+	# new version and hash at once.
+	@revalidate not path *.jpg *.png
+	header @revalidate Cache-Control "no-cache"
 	# The Android app download: saved as a file, never cached stale.
 	@apk path /download/*.apk
 	header @apk Content-Type "application/vnd.android.package-archive"

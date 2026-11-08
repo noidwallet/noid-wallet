@@ -38,7 +38,16 @@ export default function GiftDetail() {
   const [takingBack, setTakingBack] = useState(false);
   const shot = useRef<View>(null);
   // Re-locked from the background: the link is like cash, so hide it again.
-  useEffect(() => onRelock(() => setLink(null)), []);
+  // Counted, so a link still being worked out when the lock returns is dropped.
+  const relocks = useRef(0);
+  useEffect(
+    () =>
+      onRelock(() => {
+        relocks.current++;
+        setLink(null);
+      }),
+    [],
+  );
   // Shared card images hold the claim QR: they are removed a few minutes after
   // sharing and, at the latest, when this screen closes (see lib/shareImage).
   useEffect(() => removeSharedFiles, []);
@@ -64,16 +73,29 @@ export default function GiftDetail() {
     setError(null);
     if (!(await w.confirmUser('Show the gift link'))) return;
     try {
-      setLink(await deriveLink());
+      const at = relocks.current;
+      const l = await deriveLink();
+      if (relocks.current === at) setLink(l);
     } catch (e) {
       setError((e as Error).message);
     }
   }
 
   // Right after creating it the user just confirmed with their phone lock.
+  // Once only: a later change to the gift (its status updating) must never
+  // show the link again after a re-lock hid it.
+  const freshShown = useRef(false);
   useEffect(() => {
-    if (fresh) deriveLink().then(setLink, (e: Error) => setError(e.message));
-  }, [fresh, deriveLink]);
+    if (!fresh || freshShown.current || !gift) return;
+    freshShown.current = true;
+    const at = relocks.current;
+    deriveLink().then(
+      (l) => {
+        if (relocks.current === at) setLink(l);
+      },
+      (e: Error) => setError(e.message),
+    );
+  }, [fresh, gift, deriveLink]);
 
   const check = useCallback(() => {
     if (!gift) return;

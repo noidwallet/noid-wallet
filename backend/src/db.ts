@@ -35,7 +35,9 @@ export function openDb(path: string): Db {
       counterparty TEXT,
       PRIMARY KEY (address, txid)
     );
-    CREATE INDEX IF NOT EXISTS address_txs_by_height ON address_txs (address, height DESC);
+    -- History pages in (height DESC, txid) order straight from this index.
+    CREATE INDEX IF NOT EXISTS address_txs_by_page ON address_txs (address, height DESC, txid);
+    DROP INDEX IF EXISTS address_txs_by_height;
     CREATE INDEX IF NOT EXISTS txs_by_height ON txs (height);
     CREATE TABLE IF NOT EXISTS push_subs (
       address TEXT NOT NULL,

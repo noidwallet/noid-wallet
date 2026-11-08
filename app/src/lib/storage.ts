@@ -122,6 +122,8 @@ export interface PendingTx {
   inputSlots: number[];
   /** Token, NFT and collection records it spends (collections, mints, burns). */
   recordSlots?: number[];
+  /** Creation IDs of `recordSlots`, same order (NOID 1.3.1 and later). */
+  recordIds?: string[];
   /** Which action, for refusals that spent records only ("burn:<token id>"). */
   refusalScope?: string;
   /** Origin ids of the input coins (same order), so a reused slot number is never mistaken for them. */

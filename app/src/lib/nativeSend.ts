@@ -116,13 +116,14 @@ export async function executeNativeSend(c: NativeSendOpts): Promise<{ built: Bui
       throw new Error('The wallet built a different transfer than the one you reviewed, so it was not sent. Try again.');
     }
     const noidSlots = built.noidInputs.map((i) => i.slotIndex);
+    const noidIds = built.noidInputs.map((i) => i.creationId);
     const locked = pendingInputs(c.pending);
     if (noidSlots.some((s) => locked.has(s))) {
       throw new Error('This transfer would reuse NOID from a payment that hasn’t confirmed yet. Try again in a minute.');
     }
     const utxos = c.utxos ? await c.utxos() : (await c.api.utxos(c.address)).utxos;
     try {
-      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight);
+      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, undefined, noidIds);
     } catch (e) {
       if (!(e instanceof RefusedButSpent)) throw e;
       throw new RefusedButSpent(
@@ -144,7 +145,7 @@ export async function executeNativeSend(c: NativeSendOpts): Promise<{ built: Bui
       fee: b.networkFee,
       walletFee: b.walletFee,
       inputSlots: noidSlots,
-      inputIds: built.noidInputs.map((i) => i.creationId),
+      inputIds: noidIds,
       outputSlots: built.outputSlots,
       createdAt: Date.now(),
       builtAtHeight: b.parentHeight,
@@ -158,13 +159,13 @@ export async function executeNativeSend(c: NativeSendOpts): Promise<{ built: Bui
     } catch (e) {
       if (!(e instanceof ApiError) || e.ambiguous) throw new SubmitUnknown(built.txid);
       await c.discard(built.txid);
-      noteRefused(c.address, noidSlots, b.parentHeight);
+      noteRefused(c.address, noidSlots, b.parentHeight, { ids: noidIds });
       lastError = e;
       if (!e.retryable) throw e;
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       continue;
     }
-    clearRefusals(c.address, noidSlots);
+    clearRefusals(c.address, { slots: noidSlots, ids: noidIds });
     const sent: PendingTx = { ...record, state: 'submitted' };
     await c.record(sent);
     return { built, pending: sent };

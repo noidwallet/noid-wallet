@@ -63,6 +63,7 @@ function harness(opts: { submits?: ('ok' | 'lost' | 'stale' | 'rejected')[]; rev
         txid: 't1',
         noidInputs: [{ slotIndex: 7, creationId: '42' }],
         recordInputSlots: [8],
+        recordInputs: [{ slotIndex: 8, creationId: '88' }],
         outputSlots: [500, 501, 502, 503],
         proveMs: 10,
         ...opts.built,

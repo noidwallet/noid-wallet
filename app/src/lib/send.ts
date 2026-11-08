@@ -25,6 +25,12 @@ import { WALLET_FEE_ADDRESS, walletFeeFor } from './walletFee';
  *  - the next payment must spend at least one of them,
  * which makes the two payments mutually exclusive: at most one can confirm.
  *
+ * A coin is its slot AND its creation ID. Once a coin is spent, its slot can
+ * hold a new coin, but every new coin gets a fresh creation ID and a spend is
+ * bound to the exact one (noid_chain state.rs). Comparing slots alone would
+ * let a server that relayed the "refused" payment pay a small coin into the
+ * freed slot and pass the retry as "the same coin": both would confirm.
+ *
  * Every refusal is remembered, whatever reason the server gives, on disk (so a
  * restart doesn't forget it), for at least 12 hours, and longer while the
  * chain height says the refused transaction could still be mined (until the
@@ -36,6 +42,8 @@ import { WALLET_FEE_ADDRESS, walletFeeFor } from './walletFee';
 export interface Refusal {
   address: string;
   slots: number[];
+  /** Creation IDs of `slots`, in the same order (refusals saved by NOID 1.3.0 and older lack them). */
+  ids?: string[];
   /**
    * Token, NFT or collection records it spent (not in the NOID coin list). A
    * burn can spend no NOID at all when its payout covers the fees; its token
@@ -43,6 +51,8 @@ export interface Refusal {
    * spending it can ever confirm.
    */
   records?: number[];
+  /** Creation IDs of `records`, in the same order. */
+  recordIds?: string[];
   /**
    * For a refusal that spent records only (a burn whose payout covers the
    * fees): which action it was ("burn:<token id>"). Only the same action is
@@ -58,11 +68,25 @@ const EPOCH_BLOCKS = 144;
 let refused: Refusal[] = [];
 let refusalStore: { load: () => Refusal[]; save: (r: Refusal[]) => void } | null = null;
 
+const idList = (x: unknown, n: number): x is string[] => Array.isArray(x) && x.length === n && x.every((i) => typeof i === 'string');
+
 /** Keep refusals on disk (the wallet sets this at start). */
 export function setRefusalStore(store: { load: () => Refusal[]; save: (r: Refusal[]) => void }) {
   refusalStore = store;
   try {
-    refused = store.load().filter((r) => r && typeof r.address === 'string' && Array.isArray(r.slots));
+    refused = store
+      .load()
+      .filter((r) => r && typeof r.address === 'string' && Array.isArray(r.slots))
+      .map((r) => {
+        // Malformed ID lists are dropped: the slot-only comparison of older
+        // versions still applies to them.
+        const { ids, recordIds, ...rest } = r;
+        return {
+          ...rest,
+          ...(idList(ids, r.slots.length) ? { ids } : {}),
+          ...(idList(recordIds, (r.records ?? []).length) ? { recordIds } : {}),
+        };
+      });
   } catch {
     refused = [];
   }
@@ -84,15 +108,38 @@ export function refusalLive(r: Refusal, now: number, height?: number): boolean {
   return height < (Math.floor(r.height / EPOCH_BLOCKS) + 2) * EPOCH_BLOCKS;
 }
 
-export function noteRefused(address: string, slots: number[], height?: number, extra: { records?: number[]; scope?: string } = {}) {
+/** A creation ID in one spelling ("042" and "42" are the same coin), or undefined when it isn't known. */
+function known(id: string | number | undefined | null): string | undefined {
+  if (id === undefined || id === null || id === '') return undefined;
+  const t = String(id);
+  return /^\d{1,25}$/.test(t) ? BigInt(t).toString() : t;
+}
+
+/**
+ * Is the coin (slot, id) one of `slots` (with creation IDs `ids`)? A coin whose
+ * ID isn't known (a refusal saved by an older version) matches by slot alone;
+ * a known ID must match exactly.
+ */
+function among(slot: number, id: string | undefined, slots: number[], ids: (string | undefined)[] | undefined): boolean {
+  return slots.some((s, j) => s === slot && (id === undefined || known(ids?.[j]) === id));
+}
+
+export function noteRefused(
+  address: string,
+  slots: number[],
+  height?: number,
+  extra: { ids?: string[]; records?: number[]; recordIds?: string[]; scope?: string } = {},
+) {
   const records = extra.records ?? [];
   if (!slots.length && !(records.length && extra.scope)) return;
   refused.push({
     address,
     slots,
     at: Date.now(),
+    ...(idList(extra.ids, slots.length) ? { ids: extra.ids } : {}),
     ...(height !== undefined ? { height } : {}),
     ...(records.length ? { records } : {}),
+    ...(records.length && idList(extra.recordIds, records.length) ? { recordIds: extra.recordIds } : {}),
     ...(extra.scope ? { scope: extra.scope } : {}),
   });
   persist();
@@ -121,19 +168,32 @@ function liveRefusals(address: string, now: number, height?: number): Refusal[] 
   return refused.filter((r) => r.address === address && refusalLive(r, now, height));
 }
 
+/** The listed coins by slot: value and creation ID. */
+function listing(utxos: Utxo[]) {
+  return new Map(utxos.map((u) => [u.slotIndex, { value: u.value, id: known(u.creationId) }]));
+}
+
+/** Every coin of `r` is still listed, as the same coin (same creation ID). */
+function allStillListed(r: Refusal, listed: ReturnType<typeof listing>): boolean {
+  return r.slots.every((s, i) => {
+    const coin = listed.get(s);
+    const id = known(r.ids?.[i]);
+    return !!coin && (id === undefined || coin.id === id);
+  });
+}
+
 /**
  * Coins to leave out of the next plan so the core (which takes the largest
  * coins first) starts with a refused coin: every other coin at least as large
  * as the largest refused one. Null when nothing needs steering.
  */
 export function steerToRefused(address: string, utxos: Utxo[], now = Date.now(), height?: number): number[] | null {
-  const live = liveRefusals(address, now, height);
-  if (!live.length) return null;
-  const listed = new Map(utxos.map((u) => [u.slotIndex, u.value]));
+  const live = liveRefusals(address, now, height).filter((r) => r.slots.length);
+  if (!live.length) return null; // only records: nothing to steer among coins
+  const listed = listing(utxos);
+  if (live.some((r) => !allStillListed(r, listed))) return null; // checkRefusals reports it
   const refusedSlots = new Set(live.flatMap((r) => r.slots));
-  if (refusedSlots.size === 0) return null; // only records: nothing to steer among coins
-  if ([...refusedSlots].some((s) => !listed.has(s))) return null; // checkRefusals reports it
-  const top = Math.max(...[...refusedSlots].map((s) => listed.get(s)!));
+  const top = Math.max(...[...refusedSlots].map((s) => listed.get(s)!.value));
   return utxos.filter((u) => !refusedSlots.has(u.slotIndex) && u.value >= top).map((u) => u.slotIndex);
 }
 
@@ -144,27 +204,34 @@ export function checkRefusals(
   inputSlots: number[],
   now = Date.now(),
   height?: number,
-  /** Records the new transaction spends (token, NFT and collection actions), and which action it is. */
-  records?: { slots: number[]; scope?: string },
+  /** Records the new transaction spends (token, NFT and collection actions), their creation IDs, and which action it is. */
+  records?: { slots: number[]; ids?: string[]; scope?: string },
+  /**
+   * Creation IDs of `inputSlots`, as the new transaction spends them. Left
+   * out for a plain payment, which spends the coins exactly as listed.
+   */
+  inputIds?: string[],
 ) {
   const before = refused.length;
   refused = refused.filter((r) => refusalLive(r, now, height));
   if (refused.length !== before) persist();
-  const listed = new Set(utxos.map((u) => u.slotIndex));
+  const listed = listing(utxos);
+  const newIds = inputIds ?? inputSlots.map((s) => listed.get(s)?.id);
+  const newRecords = records?.slots ?? [];
   for (const r of refused) {
     if (r.address !== address) continue;
     const refusedRecords = r.records ?? [];
-    const newRecords = records?.slots ?? [];
+    const sharesRecord = refusedRecords.some((s, i) => among(s, known(r.recordIds?.[i]), newRecords, records?.ids));
     if (!r.slots.length) {
       // Spent records only: only the same action can repeat it. Its records
       // (the token's single reserve record) change when it confirms, so a new
       // plan that can't reuse them means it may have gone through.
       if (!r.scope || r.scope !== records?.scope) continue;
-      if (!refusedRecords.some((s) => newRecords.includes(s))) throw new RefusedButSpent(true);
+      if (!sharesRecord) throw new RefusedButSpent(true);
       continue;
     }
-    if (r.slots.some((s) => !listed.has(s))) throw new RefusedButSpent(true);
-    const shares = r.slots.some((s) => inputSlots.includes(s)) || refusedRecords.some((s) => newRecords.includes(s));
+    if (!allStillListed(r, listed)) throw new RefusedButSpent(true);
+    const shares = r.slots.some((s, i) => among(s, known(r.ids?.[i]), inputSlots, newIds)) || sharesRecord;
     if (!shares) throw new RefusedButSpent(false);
   }
 }
@@ -178,11 +245,20 @@ export function overrideRefusals(address: string) {
   persist();
 }
 
-export function clearRefusals(address: string, inputSlots: number[], recordSlots: number[] = []) {
-  // The new payment shares coins with these, so only one of them can ever confirm.
+export function clearRefusals(
+  address: string,
+  inputs: { slots: number[]; ids?: (string | undefined)[] },
+  records: { slots: number[]; ids?: (string | undefined)[] } = { slots: [] },
+) {
+  // The new payment spends one of the same coins, so only one of them can ever confirm.
   const before = refused.length;
   refused = refused.filter(
-    (r) => r.address !== address || !(r.slots.some((s) => inputSlots.includes(s)) || (r.records ?? []).some((s) => recordSlots.includes(s))),
+    (r) =>
+      r.address !== address ||
+      !(
+        r.slots.some((s, i) => among(s, known(r.ids?.[i]), inputs.slots, inputs.ids)) ||
+        (r.records ?? []).some((s, i) => among(s, known(r.recordIds?.[i]), records.slots, records.ids))
+      ),
   );
   if (refused.length !== before) persist();
 }
@@ -352,6 +428,8 @@ export async function submitLoop(
     }
 
     // Claims spend the gift's coins, not this wallet's: tracked under the gift's address.
+    // The coins it spends, exactly as listed (the core forges from this same list).
+    const inputIds = built.inputSlots.map((s) => String(utxos.find((u) => u.slotIndex === s)?.creationId ?? ''));
     checkRefusals(c.address, utxos, built.inputSlots, Date.now(), prep.height);
 
     const record: PendingTx = {
@@ -364,7 +442,7 @@ export async function submitLoop(
       fee: built.fee,
       ...(built.walletFee ? { walletFee: built.walletFee } : {}),
       inputSlots: built.inputSlots,
-      inputIds: built.inputSlots.map((s) => String(utxos.find((u) => u.slotIndex === s)?.creationId ?? '')),
+      inputIds,
       outputSlots: built.outputSlots,
       createdAt: Date.now(),
       builtAtHeight: prep.height,
@@ -379,7 +457,7 @@ export async function submitLoop(
       if (!(e instanceof ApiError) || e.ambiguous) throw new SubmitUnknown(built.txid);
       // The node clearly refused it, so it was never relayed and cannot confirm.
       await c.discard(built.txid);
-      noteRefused(c.address, built.inputSlots, prep.height);
+      noteRefused(c.address, built.inputSlots, prep.height, { ids: inputIds });
       lastError = e;
       // Built just before the Parano1d v2.1 upgrade but checked after it: the
       // proof format changed, so build it again once (with the new format).
@@ -388,7 +466,7 @@ export async function submitLoop(
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       continue;
     }
-    clearRefusals(c.address, built.inputSlots);
+    clearRefusals(c.address, { slots: built.inputSlots, ids: inputIds });
     const sent: PendingTx = { ...record, state: 'submitted' };
     await c.record(sent);
     return { built, pending: sent };
@@ -503,7 +581,9 @@ export async function reconcileOne(api: Api, p: PendingTx, walletAddress?: strin
     return { ...p, state: 'submitted' };
   } catch (e) {
     if (e instanceof ApiError && !e.ambiguous && DEAD.has(e.code)) {
-      if (walletAddress && p.kind !== 'claim') noteRefused(walletAddress, p.inputSlots, p.builtAtHeight, { records: p.recordSlots, scope: p.refusalScope });
+      if (walletAddress && p.kind !== 'claim') {
+        noteRefused(walletAddress, p.inputSlots, p.builtAtHeight, { ids: p.inputIds, records: p.recordSlots, recordIds: p.recordIds, scope: p.refusalScope });
+      }
       return null;
     }
     return p;

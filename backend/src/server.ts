@@ -2,6 +2,8 @@ import Fastify, { LogController, type FastifyInstance } from "fastify";
 import rateLimit from "@fastify/rate-limit";
 import { randomBytes } from "node:crypto";
 
+import { clientKey, makeGate } from "./gate.js";
+export { clientKey } from "./gate.js";
 import { registerAssetRoutes, type AssetDeps } from "./assets.js";
 import { registerHeaderRoutes, type HeaderDeps } from "./headers.js";
 import { registerNativeRoutes, type NativeDeps } from "./native.js";
@@ -84,17 +86,6 @@ async function txKnown(txid: string): Promise<boolean> {
 }
 
 /** Rate-limit key: IPv4 as is, IPv6 by its /64 network (one customer's block). */
-export function clientKey(ip: string): string {
-  const v4 = /^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip);
-  if (v4) return v4[1]!;
-  if (!ip.includes(":")) return ip;
-  const [head = "", tail = ""] = ip.split("::");
-  const h = head ? head.split(":") : [];
-  const t = tail ? tail.split(":") : [];
-  const full = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
-  return full.slice(0, 4).map((x) => x.toLowerCase().replace(/^0+(?=.)/, "")).join(":") + "::/64";
-}
-
 function intParam(raw: string | undefined, fallback: number, min: number, max: number): number {
   if (raw === undefined || raw === "") return fallback;
   if (!/^\d+$/.test(raw)) throw badRequest("Invalid number in query.");
@@ -122,6 +113,9 @@ export async function buildServer(
     logController: new LogController({ disableRequestLogging: true }),
     trustProxy: opts.trustProxy ? "127.0.0.1" : false,
     bodyLimit: MAX_INTENT_HEX + 4096,
+    // The whole request (an upload of up to about 9 MB included) must arrive
+    // within 2 minutes, so a slow trickle can't hold a place for ever.
+    requestTimeout: 120_000,
   });
   // Many phones share one public IP on mobile networks (CGNAT), so limits are
   // generous and also keyed on the app's random install id.
@@ -314,19 +308,14 @@ export async function buildServer(
    * Relay a finished intent. Idempotent: resubmitting the same intent (same
    * txid) after a lost response returns success, never a second payment.
    */
-  // Submits held open at once, for all clients: each can take the node up to 90 s.
-  let submitsInFlight = 0;
-  const MAX_SUBMITS = 16;
+  // Submits held open at once: each can take the node up to 90 s. No line:
+  // the phone retries a busy answer.
+  const submitGate = makeGate({ running: 16, waiting: 0, perClient: 6 });
   app.post<{ Body: { intentHex?: string; txid?: string } }>(
     "/v1/submit",
     { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
     async (req, reply) => {
-      if (submitsInFlight >= MAX_SUBMITS) {
-        reply.code(503);
-        return { error: { code: "busy", message: "The wallet server is busy. Try again in a moment.", retryable: true } };
-      }
-      submitsInFlight++;
-      try {
+      const done = await submitGate.run(clientKey(req.ip), async () => {
         const hex = String(req.body?.intentHex ?? "").trim().toLowerCase();
         const txid = String(req.body?.txid ?? "").trim().toLowerCase();
         // A payment (paged spend, marker 0xa3) or a token/NFT transfer
@@ -368,9 +357,12 @@ export async function buildServer(
           reply.code(503);
           return { error: { code: "unknown_status", message: "The network did not answer in time. Your wallet is checking whether it went through." } };
         }
-      } finally {
-        submitsInFlight--;
+      });
+      if (!done) {
+        reply.code(503);
+        return { error: { code: "busy", message: "The wallet server is busy. Try again in a moment.", retryable: true } };
       }
+      return done.value;
     },
   );
 
@@ -402,7 +394,7 @@ export async function buildServer(
     "/v1/address/:address/history",
     async (req) => {
       const a = address(req.params.address);
-      const limit = intParam(req.query.limit, 30, 1, 100);
+      const limit = intParam(req.query.limit, 30, 1, 50);
       const native = req.query.native === "1";
       let rows: { height: number; txid: string }[];
       const select =
@@ -414,12 +406,18 @@ export async function buildServer(
         const m = /^(\d+):([0-9a-f]{64})$/.exec(req.query.before);
         if (!m) throw badRequest("Invalid history cursor.");
         const h = Number(m[1]);
-        rows = db
-          .prepare(
-            `${select} WHERE a.address = ?${only} AND (a.height < ? OR (a.height = ? AND a.txid > ?))
-             ORDER BY a.height DESC, a.txid ASC LIMIT ?`,
-          )
-          .all(a, h, h, m[2], limit) as typeof rows;
+        // Two index-ordered parts instead of one OR (which made SQLite sort):
+        // the rest of the cursor's block, then the older blocks.
+        const same = db
+          .prepare(`${select} WHERE a.address = ?${only} AND a.height = ? AND a.txid > ? ORDER BY a.txid ASC LIMIT ?`)
+          .all(a, h, m[2], limit) as typeof rows;
+        const older =
+          same.length < limit
+            ? (db
+                .prepare(`${select} WHERE a.address = ?${only} AND a.height < ? ORDER BY a.height DESC, a.txid ASC LIMIT ?`)
+                .all(a, h, limit - same.length) as typeof rows)
+            : [];
+        rows = [...same, ...older];
       } else {
         rows = db.prepare(`${select} WHERE a.address = ?${only} ORDER BY a.height DESC, a.txid ASC LIMIT ?`).all(a, limit) as typeof rows;
       }

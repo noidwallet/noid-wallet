@@ -127,7 +127,9 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
       throw new Error('The wallet built a different transaction than the one you reviewed, so it was not sent. Try again.');
     }
     const noidSlots = built.noidInputs.map((i) => i.slotIndex);
-    const recordSlots = built.recordInputSlots;
+    const noidIds = built.noidInputs.map((i) => i.creationId);
+    const recordSlots = built.recordInputs.map((i) => i.slotIndex);
+    const recordIds = built.recordInputs.map((i) => i.creationId);
     const scope = c.action.kind === 'burnToken' ? `burn:${c.action.assetId}` : undefined;
     const locked = pendingInputs(c.pending);
     if (noidSlots.some((s) => locked.has(s))) {
@@ -135,7 +137,7 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
     }
     const utxos = c.utxos ? await c.utxos() : (await c.api.utxos(c.address)).utxos;
     try {
-      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, { slots: recordSlots, scope });
+      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, { slots: recordSlots, ids: recordIds, scope }, noidIds);
     } catch (e) {
       if (!(e instanceof RefusedButSpent)) throw e;
       throw new RefusedButSpent(
@@ -158,8 +160,9 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
       walletFee: b.walletFee,
       inputSlots: noidSlots,
       recordSlots,
+      recordIds,
       ...(scope ? { refusalScope: scope } : {}),
-      inputIds: built.noidInputs.map((i) => i.creationId),
+      inputIds: noidIds,
       outputSlots: built.outputSlots,
       createdAt: Date.now(),
       builtAtHeight: b.parentHeight,
@@ -176,13 +179,13 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
         throw new SubmitUnknown(built.txid);
       }
       await c.discard(built.txid);
-      noteRefused(c.address, noidSlots, b.parentHeight, { records: recordSlots, scope });
+      noteRefused(c.address, noidSlots, b.parentHeight, { ids: noidIds, records: recordSlots, recordIds, scope });
       lastError = e;
       if (!e.retryable) throw e;
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       continue;
     }
-    clearRefusals(c.address, noidSlots, recordSlots);
+    clearRefusals(c.address, { slots: noidSlots, ids: noidIds }, { slots: recordSlots, ids: recordIds });
     const sent: PendingTx = { ...record, state: 'submitted' };
     await c.record(sent);
     c.onSent?.(built);

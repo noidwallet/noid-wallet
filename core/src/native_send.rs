@@ -123,6 +123,9 @@ pub struct BuiltNativeSend {
     pub noid_inputs: Vec<NoidInput>,
     /// Token and NFT records the send spends.
     pub record_input_slots: Vec<u32>,
+    /// The same records with their creation IDs: a slot can be reused, a
+    /// creation ID never (the refused-transaction guard compares both).
+    pub record_inputs: Vec<NoidInput>,
     /// Every output slot it creates.
     pub output_slots: Vec<u32>,
     pub prove_ms: u64,
@@ -505,6 +508,12 @@ pub fn build_native_send(secret: &MasterSecret, key_index: u32, req: &NativeSend
             .map(|c| NoidInput { slot_index: c.input.slot_index, creation_id: c.input.creation_id.to_string() })
             .collect(),
         record_input_slots: facts.inputs.iter().filter(|c| c.opening.is_some()).map(|c| c.input.slot_index).collect(),
+        record_inputs: facts
+            .inputs
+            .iter()
+            .filter(|c| c.opening.is_some())
+            .map(|c| NoidInput { slot_index: c.input.slot_index, creation_id: c.input.creation_id.to_string() })
+            .collect(),
         output_slots: facts.outputs.iter().map(|c| c.output.slot_index).collect(),
         review,
         prove_ms,
@@ -642,6 +651,8 @@ mod tests {
         assert_eq!(built.review, review);
         assert_eq!(built.noid_inputs, vec![NoidInput { slot_index: 1, creation_id: "42".into() }]);
         assert_eq!(built.record_input_slots, vec![2]);
+        assert_eq!(built.record_inputs.iter().map(|r| r.slot_index).collect::<Vec<_>>(), vec![2]);
+        assert!(built.record_inputs.iter().all(|r| r.creation_id.parse::<u64>().is_ok()));
         assert_eq!(built.output_slots.len(), 4);
         let sent = NativeIntent::from_bytes(&hex::decode(&built.intent_hex).unwrap()).unwrap();
         let facts = sent.checked(chain(), HEIGHT).unwrap();

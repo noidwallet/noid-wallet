@@ -71,6 +71,7 @@ function harness(action: NativeAction, opts: { submits?: ('ok' | 'lost' | 'rejec
         txid: 't1',
         noidInputs: [{ slotIndex: 7, creationId: '42' }],
         recordInputSlots: [8],
+        recordInputs: [{ slotIndex: 8, creationId: '88' }],
         outputSlots: [500, 501, 502],
         proveMs: 10,
         ...opts.built,
@@ -180,14 +181,25 @@ test('execute: a different build is not sent; a lost reply keeps the saved one',
 });
 
 test('execute: a refused burn that spent no NOID still makes the next one reuse its token reserve', async () => {
-  const noNoid = { noidInputs: [], recordInputSlots: [3, 2] };
+  const noNoid = {
+    noidInputs: [],
+    recordInputSlots: [3, 2],
+    recordInputs: [
+      { slotIndex: 3, creationId: '33' },
+      { slotIndex: 2, creationId: '22' },
+    ],
+  };
   const h = harness(burn, { submits: ['rejected'], built: noNoid });
   await assert.rejects(executeNativeAction(h.c));
   const scope = `burn:${ASSET}`;
   // A different reserve record: the first burn may have confirmed. Say so.
   assert.throws(() => checkRefusals(ME, [], [], Date.now(), 290_000, { slots: [9, 8], scope }), (e) => e instanceof RefusedButSpent && e.missing);
   // The same reserve record: only one of the two can ever confirm.
-  assert.doesNotThrow(() => checkRefusals(ME, [], [], Date.now(), 290_000, { slots: [3, 5], scope }));
+  assert.doesNotThrow(() => checkRefusals(ME, [], [], Date.now(), 290_000, { slots: [3, 5], ids: ['33', '55'], scope }));
+  // The same slot holding a new record (the first burn confirmed and its new
+  // reserve landed there): not the same record, so it may have gone through.
+  assert.throws(() => checkRefusals(ME, [], [], Date.now(), 290_000, { slots: [3, 5], ids: ['99', '55'], scope }), (e) => e instanceof RefusedButSpent && e.missing);
+  assert.throws(() => checkRefusals(ME, [], [], Date.now(), 290_000, { slots: [3, 5], scope }), (e) => e instanceof RefusedButSpent && e.missing, 'IDs unknown: not the same');
   // Plain NOID payments and other actions aren't blocked by it.
   assert.doesNotThrow(() => checkRefusals(ME, [{ slotIndex: 7, value: 1, creationId: '1' }], [7], Date.now(), 290_000));
   assert.doesNotThrow(() => checkRefusals(ME, [], [7], Date.now(), 290_000, { slots: [] }));

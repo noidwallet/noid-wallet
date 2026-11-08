@@ -10,8 +10,9 @@ dist/
 web-build/
 app/android/
 app/ios/
-# Built native library (rebuild with: npm run core:android)
+# Built native library (rebuild with: npm run core:android) and its Gradle output
 app/modules/noid-core/android/src/main/jniLibs/
+app/modules/noid-core/android/build/
 # Backend data
 backend/data/
 *.sqlite
@@ -28,3 +29,5 @@ backend/data/
 google-services.json
 firebase-service-account*.json
 *firebase-adminsdk*.json
+# Local scratch
+_to_delete/

@@ -277,7 +277,14 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         // free its coins early (see settleConfirmed).
         if (next?.confirmedAt) {
           const verdict = settleConfirmed(next, liveCoins, listed.has(next.txid), Date.now());
-          if (verdict === 'refuse') noteRefused(meta.address, next.inputSlots, next.builtAtHeight, { records: next.recordSlots, scope: next.refusalScope });
+          if (verdict === 'refuse') {
+            noteRefused(meta.address, next.inputSlots, next.builtAtHeight, {
+              ids: next.inputIds,
+              records: next.recordSlots,
+              recordIds: next.recordIds,
+              scope: next.refusalScope,
+            });
+          }
           if (verdict !== 'keep') next = null;
         }
         if (next === p) continue;

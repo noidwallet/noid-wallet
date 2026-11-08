@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 
 import type { Db } from "./db.js";
+import { clientKey, makeGate } from "./gate.js";
 import { readBounded } from "./http.js";
 import { rpc as nodeRpc, type ChainInfo, type RpcMethod } from "./rpc.js";
 
@@ -63,6 +64,9 @@ const PUBLISH_DEADLINE_MS = 6 * 60 * 60 * 1000;
 const LATE_ITEMS_MS = 45 * 60 * 1000;
 const MAX_PUBLISH_ATTEMPTS = 8;
 const KEEP_DONE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Uploads (up to about 9 MB each) being received at once, and per client. */
+const MAX_UPLOADS = 6;
+const MAX_UPLOADS_PER_CLIENT = 2;
 
 export interface PublishDeps {
   rpc?: <T>(method: RpcMethod, params?: unknown[], timeoutMs?: number) => Promise<T>;
@@ -308,8 +312,15 @@ export class Publisher {
     return items.n + intents.n;
   }
 
-  private checkIntent(input: CheckInput): Promise<CheckOutput> {
-    return this.deps.checkIntent ? this.deps.checkIntent(input) : runTool<CheckOutput>(this.deps.receiptTool!, input);
+  /** Checks run the receipt tool: two at a time, a few more waiting (the worker runs its own, one at a time). */
+  private readonly checkGate = makeGate({ running: 2, waiting: 8, perClient: 10 });
+
+  private async checkIntent(input: CheckInput): Promise<CheckOutput> {
+    const r = await this.checkGate.run("all", () =>
+      this.deps.checkIntent ? this.deps.checkIntent(input) : runTool<CheckOutput>(this.deps.receiptTool!, input),
+    );
+    if (!r) throw new Error("too many checks at once");
+    return r.value;
   }
 
   /** Queue one item, if the transaction is real and creates it. */
@@ -541,15 +552,49 @@ export class Publisher {
 }
 
 export function registerPublishRoutes(app: FastifyInstance, publisher: Publisher) {
+  // Large uploads being received, for all clients and per client. Counted
+  // before the body is read, so a few clients can't make the server hold many.
+  let uploads = 0;
+  const perClient = new Map<string, number>();
+  const counted = new WeakSet<object>();
+  const release = (req: object, key: string) => {
+    if (!counted.has(req)) return;
+    counted.delete(req);
+    uploads--;
+    const n = (perClient.get(key) ?? 1) - 1;
+    if (n <= 0) perClient.delete(key);
+    else perClient.set(key, n);
+  };
+
   app.post<{ Body: Body }>(
     "/v1/publish",
-    // One item per request: a collection, or one NFT of a mint (picture up to 4 MB as hex).
-    { config: { rateLimit: { max: 30, timeWindow: "1 minute" } }, bodyLimit: 2 * MAX_IMAGE_BYTES + 2 * MAX_MANIFEST_BYTES + MAX_INTENT_HEX + 4096 },
+    {
+      // One item per request: a collection, or one NFT of a mint (picture up to 4 MB as hex).
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+      bodyLimit: 2 * MAX_IMAGE_BYTES + 2 * MAX_MANIFEST_BYTES + MAX_INTENT_HEX + 4096,
+      // Before the body is read: refuse at once when publishing is off or too
+      // many uploads are already coming in.
+      onRequest: async (req, reply) => {
+        if (!publisher.enabled) {
+          reply.code(503).send({ error: { code: "publish_unavailable", message: "Publishing details is not available right now." } });
+          return reply;
+        }
+        const key = clientKey(req.ip);
+        if (uploads >= MAX_UPLOADS || (perClient.get(key) ?? 0) >= MAX_UPLOADS_PER_CLIENT) {
+          reply.code(503).send({ error: { code: "busy", message: "The wallet server is busy. Try again in a moment." } });
+          return reply;
+        }
+        uploads++;
+        perClient.set(key, (perClient.get(key) ?? 0) + 1);
+        counted.add(req);
+        // The response's "close" always fires, also when the client hangs up
+        // after sending everything (then neither hook below runs).
+        reply.raw.once("close", () => release(req, key));
+      },
+      onResponse: async (req) => release(req, clientKey(req.ip)),
+      onRequestAbort: async (req) => release(req, clientKey(req.ip)),
+    },
     async (req, reply) => {
-      if (!publisher.enabled) {
-        reply.code(503);
-        return { error: { code: "publish_unavailable", message: "Publishing details is not available right now." } };
-      }
       const item = checkItem(req.body ?? {});
       const r = await publisher.enqueue(item);
       if (r === "unavailable") {

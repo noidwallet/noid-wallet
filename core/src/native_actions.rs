@@ -95,6 +95,9 @@ pub struct BuiltNativeAction {
     pub txid: String,
     pub noid_inputs: Vec<NoidInput>,
     pub record_input_slots: Vec<u32>,
+    /// The same records with their creation IDs: a slot can be reused, a
+    /// creation ID never (the refused-transaction guard compares both).
+    pub record_inputs: Vec<NoidInput>,
     pub output_slots: Vec<u32>,
     pub prove_ms: u64,
 }
@@ -322,6 +325,12 @@ pub fn build_native_action(secret: &MasterSecret, key_index: u32, req: &NativeAc
             .map(|c| NoidInput { slot_index: c.input.slot_index, creation_id: c.input.creation_id.to_string() })
             .collect(),
         record_input_slots: facts.inputs.iter().filter(|c| c.opening.is_some()).map(|c| c.input.slot_index).collect(),
+        record_inputs: facts
+            .inputs
+            .iter()
+            .filter(|c| c.opening.is_some())
+            .map(|c| NoidInput { slot_index: c.input.slot_index, creation_id: c.input.creation_id.to_string() })
+            .collect(),
         output_slots: facts.outputs.iter().map(|c| c.output.slot_index).collect(),
         review,
         prove_ms,
@@ -443,6 +452,11 @@ mod tests {
         let facts = back.checked(chain(), HEIGHT).unwrap();
         let fee_to = parse_address(crate::tx::WALLET_FEE_ADDRESS).unwrap();
         assert!(facts.outputs.iter().any(|o| o.output.owner == fee_to && o.output.amount == COLLECTION_WALLET_FEE));
+        // Records spent are reported with the creation IDs the proof binds.
+        let spent: Vec<(u32, String)> =
+            facts.inputs.iter().filter(|c| c.opening.is_some()).map(|c| (c.input.slot_index, c.input.creation_id.to_string())).collect();
+        assert_eq!(built.record_inputs.iter().map(|r| (r.slot_index, r.creation_id.clone())).collect::<Vec<_>>(), spent);
+        assert_eq!(built.record_input_slots, spent.iter().map(|s| s.0).collect::<Vec<_>>());
     }
 
     #[test]
@@ -480,7 +494,13 @@ mod tests {
         let review = check_native_action(&me().to_bech32(), &request(&i, mint(&c, &[[1; 32], [2; 32]]))).unwrap();
         assert_eq!(review.wallet_fee, 2 * MINT_WALLET_FEE_PER_NFT);
         assert_eq!((review.first_serial.as_deref(), review.last_serial.as_deref()), (Some("4"), Some("5")));
-        build_native_action(&MasterSecret::from_hex(SECRET).unwrap(), 0, &request(&i, mint(&c, &[[1; 32], [2; 32]]))).unwrap();
+        let built = build_native_action(&MasterSecret::from_hex(SECRET).unwrap(), 0, &request(&i, mint(&c, &[[1; 32], [2; 32]]))).unwrap();
+        // The collection record it spends, with the creation ID the proof binds.
+        let facts = NativeIntent::from_bytes(&hex::decode(&built.intent_hex).unwrap()).unwrap().checked(chain(), HEIGHT).unwrap();
+        let spent: Vec<(u32, String)> =
+            facts.inputs.iter().filter(|c| c.opening.is_some()).map(|c| (c.input.slot_index, c.input.creation_id.to_string())).collect();
+        assert_eq!(spent.len(), 1);
+        assert_eq!(built.record_inputs.iter().map(|r| (r.slot_index, r.creation_id.clone())).collect::<Vec<_>>(), spent);
     }
 
     #[test]

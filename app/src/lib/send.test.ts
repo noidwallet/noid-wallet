@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { ApiError, type Api } from './api';
 import {
   checkRefusals,
+  clearRefusals,
   feeLooksWrong,
   hasUnresolvedSend,
   overrideRefusals,
@@ -80,7 +81,7 @@ function harness(submitBehaviour: ('ok' | 'lost' | 'stale' | 'spent' | 'rejected
       };
     },
   };
-  const listed = { utxos: [{ slotIndex: 7, value: 2_000_000 }] as unknown as Utxo[] };
+  const listed = { utxos: [{ slotIndex: 7, value: 2_000_000, creationId: '700' }] as Utxo[] };
   const build = async () => ({ utxos: listed.utxos, plan: plan(), outputs: 2 as const });
   return { store, calls, common, build, listed };
 }
@@ -181,13 +182,13 @@ test('refusal memory: a retry must share a coin with the refused payment', () =>
   resetRefusals();
   const h = harness(['rejected']);
   return assert.rejects(submitLoop(h.common, 'send', 'o1to', 9000, h.build), /rejected/).then(() => {
-    const utxos = [{ slotIndex: 7 }, { slotIndex: 8 }] as unknown as Utxo[];
+    const utxos = [{ slotIndex: 7, creationId: '700' }, { slotIndex: 8, creationId: '800' }] as unknown as Utxo[];
     assert.throws(
       () => checkRefusals('o1me', utxos, [8]),
       (e: unknown) => e instanceof RefusedButSpent && !e.missing,
       'coins still there but unused: no override offered',
     );
-    assert.throws(() => checkRefusals('o1me', [{ slotIndex: 8 }] as unknown as Utxo[], [8]), (e: unknown) => e instanceof RefusedButSpent && e.missing);
+    assert.throws(() => checkRefusals('o1me', [{ slotIndex: 8, creationId: '800' }] as unknown as Utxo[], [8]), (e: unknown) => e instanceof RefusedButSpent && e.missing);
     assert.doesNotThrow(() => checkRefusals('o1me', utxos, [7, 8]));
     assert.doesNotThrow(() => checkRefusals('o1other', [], [1]), 'other addresses unaffected');
     assert.throws(() => checkRefusals('o1me', [], [], Date.now() + 31 * 60_000), RefusedButSpent, 'still guarded after 30 min');
@@ -274,6 +275,52 @@ test('refusal memory: the next plan is steered to start from a refused coin', ()
   assert.deepEqual(steerToRefused('o1me', utxos, Date.now(), 2), [8, 9], 'skip coins as large as the refused one');
   assert.equal(steerToRefused('o1other', utxos), null);
   assert.equal(steerToRefused('o1me', utxos.slice(1)), null, 'refused coin gone: nothing to steer, the check reports it');
+  resetRefusals();
+});
+
+test('refusal memory: a new coin in the slot of a refused coin is not that coin', async () => {
+  // Payment A spent coin 700 in slot 7. The server says "refused" but relays it.
+  const h = harness(['rejected']);
+  await assert.rejects(submitLoop(h.common, 'send', 'o1to', 9000, h.build), /rejected/);
+  // A confirms, freeing slot 7, and the server pays a small coin into it (creation ID 999).
+  const refilled = [
+    { slotIndex: 7, value: 101_000_000, creationId: '999' },
+    ...Array.from({ length: 5 }, (_, i) => ({ slotIndex: 100 + i, value: 100_000_000, creationId: String(500 + i) })),
+  ] as Utxo[];
+  assert.throws(
+    () => checkRefusals('o1me', refilled, [7, 100, 101], Date.now(), 2),
+    (e: unknown) => e instanceof RefusedButSpent && e.missing,
+    'the refused coin is gone, whatever now sits in its slot',
+  );
+  // Nothing is steered towards the newcomer either.
+  assert.equal(steerToRefused('o1me', refilled, Date.now(), 2), null);
+  // A native transaction that names the refused slot with another creation ID doesn't share it.
+  const stillThere = [{ slotIndex: 7, value: 2_000_000, creationId: '700' }] as Utxo[];
+  assert.throws(() => checkRefusals('o1me', stillThere, [7], Date.now(), 2, undefined, ['999']), (e: unknown) => e instanceof RefusedButSpent && !e.missing);
+  assert.doesNotThrow(() => checkRefusals('o1me', stillThere, [7], Date.now(), 2, undefined, ['700']));
+  assert.doesNotThrow(() => checkRefusals('o1me', [{ slotIndex: 7, value: 2_000_000, creationId: '0700' }] as Utxo[], [7], Date.now(), 2, undefined, ['700']), 'same number, other spelling');
+  // A payment spending another coin in that slot doesn't lift the memory; one spending coin 700 does.
+  clearRefusals('o1me', { slots: [7], ids: ['999'] });
+  assert.throws(() => checkRefusals('o1me', refilled, [100], Date.now(), 2), RefusedButSpent);
+  clearRefusals('o1me', { slots: [7], ids: ['700'] });
+  assert.doesNotThrow(() => checkRefusals('o1me', refilled, [100], Date.now(), 2));
+  resetRefusals();
+});
+
+test('refusal memory: refusals saved by older versions (no creation IDs) still compare by slot', () => {
+  resetRefusals();
+  let disk: Refusal[] = [
+    { address: 'o1me', slots: [7], at: Date.now(), height: 1 },
+    // A malformed ID list is ignored, never trusted.
+    { address: 'o1me', slots: [8], ids: ['1', '2'], at: Date.now(), height: 1 } as Refusal,
+  ];
+  setRefusalStore({ load: () => disk, save: (r) => (disk = [...r]) });
+  const utxos = [
+    { slotIndex: 7, value: 5, creationId: '70' },
+    { slotIndex: 8, value: 5, creationId: '80' },
+  ] as Utxo[];
+  assert.doesNotThrow(() => checkRefusals('o1me', utxos, [7, 8]));
+  assert.throws(() => checkRefusals('o1me', utxos.slice(1), [8]), (e: unknown) => e instanceof RefusedButSpent && e.missing);
   resetRefusals();
 });
 

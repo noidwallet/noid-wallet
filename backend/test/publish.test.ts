@@ -343,3 +343,71 @@ test("the first queue layout is rebuilt", () => {
   assert.equal((db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'publish_intents'").get() as { n: number }).n, 0);
   void p;
 });
+
+test("publish route: a client can only have a few uploads coming in at once", async () => {
+  const db = openDb(join(mkdtempSync(join(tmpdir(), "noid-")), "t.sqlite"));
+  let open!: () => void;
+  const held = new Promise<void>((r) => (open = r));
+  const one = item("collection", "Slow", null);
+  const publisher = new Publisher(db, {
+    rpc: (async (method: string) => (method === "getMempoolEntry" ? { txid: TXID } : null)) as never,
+    mediaOrigin: "https://media.example/",
+    buildReceipt: async () => ({ receipt_hex: "beef", height: 1, bound: [] }),
+    checkIntent: async () => {
+      await held;
+      return { bound: [{ kind: "collection", metadata_hash: one.metadataHash }] };
+    },
+    postPublish: async () => "ok",
+  });
+  const app = await buildServer(db, new Indexer(db, { pollMs: 1000, log: () => {} }), { trustProxy: false, publisher });
+  const first = app.inject({ method: "POST", url: "/v1/publish", payload: one });
+  const second = app.inject({ method: "POST", url: "/v1/publish", payload: one });
+  await new Promise((r) => setTimeout(r, 50));
+  const third = await app.inject({ method: "POST", url: "/v1/publish", payload: one });
+  assert.equal(third.statusCode, 503);
+  assert.equal((third.json() as { error: { code: string } }).error.code, "busy");
+  open();
+  assert.equal((await first).statusCode, 200);
+  assert.equal((await second).statusCode, 200);
+  // Places are given back once answered.
+  assert.equal((await app.inject({ method: "POST", url: "/v1/publish", payload: one })).statusCode, 200);
+  await app.close();
+});
+
+test("publish route: a client that hangs up after sending gives its upload place back", async () => {
+  const { connect } = await import("node:net");
+  const db = openDb(join(mkdtempSync(join(tmpdir(), "noid-")), "t.sqlite"));
+  let open!: () => void;
+  const held = new Promise<void>((r) => (open = r));
+  const one = item("collection", "Dropped", null);
+  const publisher = new Publisher(db, {
+    rpc: (async (method: string) => (method === "getMempoolEntry" ? { txid: TXID } : null)) as never,
+    mediaOrigin: "https://media.example/",
+    buildReceipt: async () => ({ receipt_hex: "beef", height: 1, bound: [] }),
+    checkIntent: async () => {
+      await held;
+      return { bound: [{ kind: "collection", metadata_hash: one.metadataHash }] };
+    },
+    postPublish: async () => "ok",
+  });
+  const app = await buildServer(db, new Indexer(db, { pollMs: 1000, log: () => {} }), { trustProxy: false, publisher });
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const port = (app.server.address() as { port: number }).port;
+  const body = JSON.stringify(one);
+  const sendThenDrop = () =>
+    new Promise<void>((done) => {
+      const s = connect(port, "127.0.0.1", () => {
+        s.write(`POST /v1/publish HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+        setTimeout(() => s.destroy(), 100);
+      });
+      s.on("close", () => done());
+      s.on("error", () => {});
+    });
+  // Both places of this client, each dropped after the whole body was sent.
+  await sendThenDrop();
+  await sendThenDrop();
+  open();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await app.inject({ method: "POST", url: "/v1/publish", payload: one })).statusCode, 200);
+  await app.close();
+});

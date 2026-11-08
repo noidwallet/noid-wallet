@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { randomBytes } from "node:crypto";
 
+import { clientKey, makeGate } from "./gate.js";
 import { rpc as nodeRpc, RpcError, type MempoolStats, type NodeStatus, type RpcMethod } from "./rpc.js";
 
 /**
@@ -23,9 +24,8 @@ const ADDRESS_RE = /^o1[02-9ac-hj-np-z]{20,100}$/;
 const ID_RE = /^[0-9a-f]{64}$/;
 const U64_RE = /^\d{1,20}$/;
 const U64_MAX = (1n << 64n) - 1n;
-/** Planning reads up to 16,384 funding records: few at once, for all clients. */
-const MAX_IN_FLIGHT = 2;
-const MAX_WAITING = 8;
+/** Planning reads up to 16,384 funding records: few at once, and no client holds every place. */
+const PLAN_GATE = { running: 2, waiting: 8, perClient: 2 };
 /** Free output slots handed out for the wallet fee output (the phone uses one). */
 const FEE_SLOT_HINTS = 4;
 /** NFTs per mint request (the protocol allows 253; each needs its picture published). */
@@ -115,8 +115,7 @@ export function nativeRequest(body: Body): { owner: string; request: Record<stri
 
 export function registerNativeRoutes(app: FastifyInstance, deps: NativeDeps = {}) {
   const call = deps.rpc ?? (<T>(m: RpcMethod, p?: unknown[], t?: number) => nodeRpc<T>(m, p ?? [], t));
-  let inFlight = 0;
-  const waiting: (() => void)[] = [];
+  const gate = makeGate(PLAN_GATE);
 
   app.post<{ Body: Body }>(
     "/v1/native/prepare",
@@ -125,15 +124,7 @@ export function registerNativeRoutes(app: FastifyInstance, deps: NativeDeps = {}
     { config: { rateLimit: { max: 5, timeWindow: "1 minute" } }, bodyLimit: 8192 },
     async (req, reply) => {
       const { owner, request } = nativeRequest(req.body ?? {});
-      if (inFlight >= MAX_IN_FLIGHT) {
-        if (waiting.length >= MAX_WAITING) {
-          reply.code(503);
-          return { error: { code: "busy", message: "The wallet server is busy. Try again in a moment." } };
-        }
-        await new Promise<void>((resolve) => waiting.push(resolve));
-      }
-      inFlight++;
-      try {
+      const done = await gate.run(clientKey(req.ip), async () => {
         // A node that is behind would plan with spent records and an old anchor.
         const node = await call<NodeStatus>("getNodeStatus");
         if (!node.synced) {
@@ -163,10 +154,12 @@ export function registerNativeRoutes(app: FastifyInstance, deps: NativeDeps = {}
           call<MempoolStats>("getMempoolStats"),
         ]);
         return { plan, slotHints, relayFloor: mempool.fee_floor };
-      } finally {
-        inFlight--;
-        waiting.shift()?.();
+      });
+      if (!done) {
+        reply.code(503);
+        return { error: { code: "busy", message: "The wallet server is busy. Try again in a moment." } };
       }
+      return done.value;
     },
   );
 }

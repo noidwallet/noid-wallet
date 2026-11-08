@@ -95,6 +95,9 @@ export default function NewGift() {
     setError(null);
     let index = -1;
     let record: GiftRecord | null = null;
+    // Set once a funding transaction was saved, which happens right before it
+    // is handed to the server (lib/send.ts submitLoop).
+    let submitted = false;
     try {
       const secretHex = await storage.readSecret();
       const start = pickGiftIndex(w.gifts, await storage.giftHighWater());
@@ -112,7 +115,10 @@ export default function NewGift() {
         keyIndex: meta.keyIndex,
         address: meta.address,
         pending: w.pending,
-        record: w.recordPending,
+        record: (p) => {
+          submitted = true;
+          return w.recordPending(p);
+        },
         discard: w.discardPending,
         to: gift.address,
         amount: plan.amount,
@@ -130,8 +136,11 @@ export default function NewGift() {
         router.replace({ pathname: '/gift/[index]', params: { index: String(index), fresh: '1' } });
         return;
       }
-      // Definitely not sent: forget the draft so its number is reused.
-      if (record) w.removeGift(record.index);
+      // Something was handed to the server: keep the draft. A dishonest server
+      // could have relayed it while saying it refused, and the gift list follows
+      // the chain, so a gift that got funded still shows (and can be taken back).
+      // Nothing handed over: forget the draft (its number stays used either way).
+      if (record && !submitted) w.removeGift(record.index);
       if (e instanceof FeeChanged && 'selectedSlots' in e.newPlan) {
         setRefusedFor(null);
         setPlan(e.newPlan);
