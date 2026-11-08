@@ -25,6 +25,9 @@ export function isNativeFinance(tx: BlockTx): boolean {
   return tx.native != null || (tx.trades?.length ?? 0) > 0 || tx.outputs.some((o) => o.native);
 }
 
+/** Native operations whose only plain outputs are the sender's change and fees to others. */
+const OWN_CHANGE_OPS = new Set(["transfer_token", "transfer_nft", "create_collection", "mint_nft", "burn_token"]);
+
 export function classify(tx: BlockTx, feeAddresses: ReadonlySet<string> = new Set()): AddressRow[] {
   const received = new Map<string, number>();
   // Native (v2.1) token/NFT/market slots are owned by a commitment, not an
@@ -46,16 +49,18 @@ export function classify(tx: BlockTx, feeAddresses: ReadonlySet<string> = new Se
     | { operation?: unknown; token_outputs?: { owner?: unknown }[]; nft_outputs?: { owner?: unknown }[] }
     | null
     | undefined;
-  if (nativeFinance && (native?.operation === "transfer_token" || native?.operation === "transfer_nft")) {
-    // A token or NFT transfer (NOID 1.2 sends one with a wallet fee output):
-    // the sender's row shows the NOID that left (network fee plus any plain
-    // outputs to others), not its own change.
+  if (nativeFinance && typeof native?.operation === "string" && OWN_CHANGE_OPS.has(native.operation)) {
+    // A token or NFT transfer (NOID 1.2), a new collection, a mint or a burn
+    // (NOID 1.3), each with a wallet fee output: the sender's row shows the
+    // NOID that left (network fee plus any plain outputs to others), not its
+    // own change. A burn can pay back more than it costs: never below zero.
     let spent = 0;
     try {
       spent = Number(BigInt(tx.input_sum_micronoid) - BigInt(received.get(sender) ?? 0));
     } catch {
       spent = tx.fee_micronoid;
     }
+    if (spent < 0) spent = 0;
     const walletFee = others.filter(([a]) => feeAddresses.has(a.toLowerCase())).reduce((s, [, v]) => s + v, 0);
     const owners = [...(native.token_outputs ?? []), ...(native.nft_outputs ?? [])]
       .map((o) => o.owner)

@@ -155,6 +155,30 @@ test("token transfer: the sender sees the NOID that left, not its change", () =>
   assert.equal(rows.find((r) => r.address === B), undefined);
 });
 
+test("collections, mints and burns: the sender sees what they paid, not their change", () => {
+  const FEE = "o155fsn6m5au9ardteuw0qc77agzzp6a99c8j5k60qumdwus5ajwesf9magf";
+  const run = (operation: string, change: number, fee: number, walletFee: number) =>
+    classify(
+      tx({
+        input_owner: A,
+        fee_micronoid: fee,
+        input_sum_micronoid: "4285700",
+        native: { operation, token_outputs: [], nft_outputs: operation === "mint_nft" ? [{ owner: A }] : [] },
+        outputs: [
+          { slot_index: 1, amount_micronoid: 0, owner: "o1rootrecord", native: true },
+          { slot_index: 2, amount_micronoid: change, owner: A },
+          { slot_index: 3, amount_micronoid: walletFee, owner: FEE },
+        ],
+      }),
+      new Set([FEE]),
+    ).find((r) => r.address === A);
+  // The real NOID Test collection and mint: 4.2857 NOID in, fees out.
+  assert.deepEqual(run("create_collection", 4_223_500, 12_200, 50_000), { address: A, direction: "contract", amount: 62_200, fee: 12_200, walletFee: 50_000, counterparty: null });
+  assert.equal(run("mint_nft", 4_262_700, 13_000, 10_000)?.amount, 23_000);
+  // A burn whose payout is bigger than its fees: nothing shown as leaving.
+  assert.equal(run("burn_token", 4_400_000, 10_600, 5_000)?.amount, 0);
+});
+
 test("token and NFT arrivals: the recipient and what they got, never the sender's change", () => {
   const C = "o1s32s5m9ughjv2ktvxm8m7y0gmu0swys5t0ufkdnyhv02nudc23cqg7y34s";
   const T = "ab".repeat(32);
