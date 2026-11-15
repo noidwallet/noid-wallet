@@ -8,6 +8,7 @@ import { registerAssetRoutes, type AssetDeps } from "./assets.js";
 import { registerHeaderRoutes, type HeaderDeps } from "./headers.js";
 import { registerNativeRoutes, type NativeDeps } from "./native.js";
 import { registerPublishRoutes, type Publisher } from "./publish.js";
+import { registerProofRoutes, type ProofDeps } from "./proofs.js";
 import type { Db } from "./db.js";
 import type { Indexer } from "./indexer.js";
 import type { PriceFeed } from "./price.js";
@@ -104,6 +105,7 @@ export async function buildServer(
     headers?: HeaderDeps;
     native?: NativeDeps;
     publisher?: Publisher | null;
+    proofs?: ProofDeps;
   },
 ): Promise<FastifyInstance> {
   // Only trust X-Forwarded-For from the local reverse proxy (Caddy).
@@ -155,6 +157,8 @@ export async function buildServer(
   registerHeaderRoutes(app, opts.headers);
   registerNativeRoutes(app, opts.native);
   if (opts.publisher) registerPublishRoutes(app, opts.publisher);
+  const proofs = registerProofRoutes(app, opts.proofs);
+  app.decorate("proofs", proofs);
 
   // Every phone polls /v1/status: answer from a 2-second cache so a burst of
   // requests can't flood the node's RPC (which the indexer also needs).
@@ -183,7 +187,7 @@ export async function buildServer(
       relayFloor: mempool.fee_floor,
       mempool: { size: mempool.size, capacity: mempool.capacity },
       indexer: { indexedHeight: indexer.indexedHeight, healthy: indexer.lastError === null },
-      features: { price: !!opts.price, push: !!opts.notifier, assets: true, media: assets.mediaEnabled, headers: true, nativeSend: true, nativeActions: true, publish: !!opts.publisher?.enabled },
+      features: { price: !!opts.price, push: !!opts.notifier, assets: true, media: assets.mediaEnabled, headers: true, nativeSend: true, nativeActions: true, publish: !!opts.publisher?.enabled, slotProofs: proofs.enabled() },
       ...(opts.app?.latest || opts.app?.min ? { app: { latest: opts.app.latest ?? null, min: opts.app.min ?? null } } : {}),
     };
   });

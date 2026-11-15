@@ -71,6 +71,15 @@ test('the phone never takes server data it cannot read: creation ids, headers pa
   await withFetch({ address: a, balance: 5, utxos: [{ slotIndex: 1, value: 5, creationId: 9 }] }, async () => {
     await assert.rejects(api.utxos(a), (e: ApiError) => e.code === 'bad_response');
   });
+  // Only the node's own spelling: "042" would never match a proof's "42".
+  for (const creationId of ['042', '', '1'.repeat(21), '1e5']) {
+    await withFetch({ address: a, balance: 5, utxos: [{ slotIndex: 1, value: 5, creationId }] }, async () => {
+      await assert.rejects(api.utxos(a), (e: ApiError) => e.code === 'bad_response', creationId);
+    });
+  }
+  await withFetch({ address: a, balance: 5, utxos: [{ slotIndex: 1, value: 5, creationId: '18446744073709551615' }] }, async () => {
+    assert.equal((await api.utxos(a)).utxos[0]!.creationId, '18446744073709551615');
+  });
   const hex = 'ab'.repeat(212);
   await withFetch({ from: 10, tip: 12, headers: [hex, hex] }, async () => {
     assert.deepEqual((await api.headers(10, 2)).headers.length, 2);

@@ -474,6 +474,26 @@ fn dispatch(method: &str, json: &str) -> Result<Value, Error> {
             Ok(serde_json::to_value(crate::chain::ChainInfo::from(&t)).map_err(|e| Error::msg(e.to_string()))?)
         }
 
+        // A getSlotProof response, checked against a header this phone
+        // checked itself (see slot_proof.rs).
+        "verifySlotProof" => {
+            #[derive(Deserialize)]
+            struct A {
+                state: crate::chain::ChainState,
+                /// As the server sent it: read below, so a malformed proof is
+                /// told apart from the phone's own arguments.
+                proof: Value,
+                /// The slots the phone asked about, sorted and unique.
+                indices: Vec<u32>,
+            }
+            let a: A = args(json)?;
+            // The phone's own stored chain: its problems are not the server's.
+            let t = crate::chain::Tracker::load(&a.state)?;
+            let proof: crate::slot_proof::SlotProof = serde_json::from_value(a.proof)
+                .map_err(|e| Error::coded("proof_invalid", format!("The coin proof can't be read ({e}).")))?;
+            verify_slot_proof_on(&t, &proof, &a.indices)
+        }
+
         "syncHeaders" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -509,6 +529,36 @@ fn dispatch(method: &str, json: &str) -> Result<Value, Error> {
         }
 
         _ => Err(Error::msg(format!("Unknown method: {method}"))),
+    }
+}
+
+/// The phone's verdict on one coin proof, against its own chain (`t`).
+fn verify_slot_proof_on(t: &crate::chain::Tracker, proof: &crate::slot_proof::SlotProof, indices: &[u32]) -> Result<Value, Error> {
+    let phone_tip = t.tip().height;
+    let none = |status: &str| Ok(json!({ "status": status, "height": proof.height, "phoneTip": phone_tip }));
+    // The node proves at its tip. An older proof only says the coin was
+    // there back then (it may be spent since): no verdict.
+    if proof.height.saturating_add(crate::slot_proof::MAX_PROOF_LAG) < phone_tip {
+        return none("stale");
+    }
+    let Some((header, id)) = t.header_at(proof.height) else {
+        // Not a block the phone holds (yet): no verdict.
+        return none("unknown_block");
+    };
+    use crate::slot_proof::VerifyError as V;
+    match crate::slot_proof::verify(proof, &header, &id, indices) {
+        Ok(slots) => Ok(json!({
+            "status": "proven",
+            "height": header.height,
+            "blockId": hex::encode(id),
+            // Deep enough, with enough work on top, to count (chain.rs).
+            "checked": t.checked_id_at(header.height).is_some(),
+            "slots": slots,
+        })),
+        // A competing block at the tip (a fresh proof is never deep enough
+        // to count as checked): no verdict, not an alarm.
+        Err(V::OtherBlock) => none("other_block"),
+        Err(e) => Err(Error::coded("proof_invalid", format!("The coin proof doesn't check out ({e:?})."))),
     }
 }
 
@@ -596,5 +646,70 @@ mod tests {
         assert!(out["error"]["message"].as_str().unwrap().contains("64 hexadecimal"));
         let out: Value = serde_json::from_str(&call("nope", "")).unwrap();
         assert!(out["error"].is_object());
+    }
+}
+
+#[cfg(test)]
+mod slot_proof_api {
+    use super::*;
+
+    fn proof_at(height: u64, block_hash: &str) -> Value {
+        json!({ "height": height, "block_hash": block_hash, "state_root": "00".repeat(32), "log_slots": 24,
+                "slots": [{ "slot_index": 1, "value": 5, "creation_id": "7", "owner": "o1wrznmh6td3mgg9mu0a3kkxxn2lnfu827uykrnpaa90mex8su9zcs5sjxrk", "empty": false }],
+                "siblings": [] })
+    }
+
+    /// Same shape as the core's JSON answer: {"ok": ...} or {"error": ...}.
+    fn status(t: &crate::chain::Tracker, proof: Value) -> Value {
+        let p: crate::slot_proof::SlotProof = serde_json::from_value(proof).unwrap();
+        match verify_slot_proof_on(t, &p, &[1]) {
+            Ok(v) => json!({ "ok": v }),
+            Err(e) => json!({ "error": { "code": e.code } }),
+        }
+    }
+
+    #[test]
+    fn verify_slot_proof_gives_no_verdict_off_the_phones_chain_and_refuses_lies_on_it() {
+        let (mut t, target) = crate::chain::tests::test_world();
+        for _ in 0..12 {
+            crate::chain::tests::push(&mut t, 30, target);
+        }
+        let tip = t.tip().height;
+        // Ahead of the phone: not a block it holds yet.
+        let out = status(&t, proof_at(tip + 1, &"ab".repeat(32)));
+        assert_eq!(out["ok"]["status"], "unknown_block", "{out}");
+        // Behind the tip by more than MAX_PROOF_LAG: says nothing about now.
+        let old = tip - crate::slot_proof::MAX_PROOF_LAG - 1;
+        let old_id = hex::encode(t.header_at(old).unwrap().1);
+        assert_eq!(status(&t, proof_at(old, &old_id))["ok"]["status"], "stale");
+        // A competing block at a height the phone holds: no verdict, no alarm.
+        let out = status(&t, proof_at(tip, &"ab".repeat(32)));
+        assert_eq!(out["ok"]["status"], "other_block", "{out}");
+        // The phone's own block, with made-up contents: refused.
+        let id = hex::encode(t.tip_id());
+        assert_eq!(status(&t, proof_at(tip, &id))["error"]["code"], "proof_invalid");
+        let near = tip - crate::slot_proof::MAX_PROOF_LAG;
+        assert_eq!(status(&t, proof_at(near, &hex::encode(t.header_at(near).unwrap().1)))["error"]["code"], "proof_invalid");
+    }
+}
+
+#[cfg(test)]
+mod slot_proof_api_entry {
+    use super::*;
+
+    #[test]
+    fn the_core_entry_reads_the_phones_stored_chain() {
+        let t = crate::chain::Tracker::new();
+        let proof = json!({ "height": t.tip().height + 1, "block_hash": "ab".repeat(32), "state_root": "00".repeat(32), "log_slots": 24, "slots": [], "siblings": [] });
+        let out: Value = serde_json::from_str(&call("verifySlotProof", &json!({ "state": t.state(), "proof": proof, "indices": [1] }).to_string())).unwrap();
+        assert_eq!(out["ok"]["status"], "unknown_block", "{out}");
+        // A proof that can't even be read is the server's: proof_invalid.
+        let out: Value = serde_json::from_str(&call("verifySlotProof", &json!({ "state": t.state(), "proof": { "height": "x" }, "indices": [1] }).to_string())).unwrap();
+        assert_eq!(out["error"]["code"], "proof_invalid", "{out}");
+        // The phone's own unusable chain state is not blamed on the server.
+        let mut bad = serde_json::to_value(t.state()).unwrap();
+        bad["checkpoint"] = json!(1);
+        let out: Value = serde_json::from_str(&call("verifySlotProof", &json!({ "state": bad, "proof": proof, "indices": [1] }).to_string())).unwrap();
+        assert_eq!(out["error"]["code"], "bad_state", "{out}");
     }
 }

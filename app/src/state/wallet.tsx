@@ -12,6 +12,7 @@ import { noteRefused, reconcileOne, setRefusalStore, settleConfirmed } from '@/l
 import { syncChain } from '@/lib/chain';
 import { actionLabel, clearSentItems, rememberSentItem } from '@/lib/sentItems';
 import { clearPublishQueue, publishQueue } from '@/lib/publishStore';
+import { coinProofsOff, refreshCoinProofs } from '@/lib/coinProofsStore';
 import { perNoid } from '@/lib/currencies';
 import { judgePrice, type GuardState } from '@/lib/priceGuard';
 import {
@@ -240,8 +241,13 @@ export function WalletProvider({ children }: { children: ReactNode }) {
           : Promise.resolve(null),
       ]);
       setStatus(st);
-      // The phone checks the server's chain itself, in the background (lib/chain).
-      if (st.features?.headers) void syncChain(api, st.height);
+      // The phone checks the server's chain itself, in the background (lib/chain),
+      // then the listed coins against it when the server can prove them.
+      if (st.features?.headers) {
+        const synced = syncChain(api, st.height);
+        if (st.features.slotProofs) void synced.then(() => refreshCoinProofs(api, meta.address, coins.utxos, st.height)).catch(() => {});
+        else coinProofsOff(meta.address);
+      } else coinProofsOff(meta.address);
       // A failed price check keeps the last good price (it carries its own age),
       // so a value never flickers away mid-typing.
       if (px) {
@@ -420,6 +426,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         await storage.wipe();
         clearSentItems();
         clearPublishQueue();
+        coinProofsOff(null);
         assets.clear();
         setContacts([]);
         setRecipients([]);

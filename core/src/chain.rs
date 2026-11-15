@@ -331,6 +331,12 @@ impl Tracker {
         self.checked_floor
     }
 
+    /// The full header (and id) the phone checked at `height`, while it is
+    /// among the retained headers (about the last [`RETAIN`] blocks).
+    pub fn header_at(&self, height: u64) -> Option<(Header, [u8; 32])> {
+        self.retained.iter().find(|e| e.header.height == height).map(|e| (e.header, e.id))
+    }
+
     /// The block id the phone has at `height`, if it still remembers it.
     pub fn id_at(&self, height: u64) -> Option<[u8; 32]> {
         if let Some(e) = self.retained.iter().find(|e| e.header.height == height) {
@@ -481,7 +487,7 @@ impl From<&Tracker> for ChainInfo {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::headers::{GENESIS_TARGET, MAX_FUTURE_DRIFT, WINDOW_LEN};
 
@@ -546,7 +552,7 @@ mod tests {
 
     /// A test world where real blocks are 2^44 work (target 2^212), 30 s
     /// apart, with a checkpoint of 36 such blocks.
-    fn test_world() -> (Tracker, [u8; 32]) {
+    pub(crate) fn test_world() -> (Tracker, [u8; 32]) {
         let mut target = [0u8; 32];
         target[26] = 0x10;
         let mut headers: Vec<Header> = Vec::new();
@@ -580,7 +586,7 @@ mod tests {
     }
 
     /// Pushing straight in (no PoW check) models headers the checks accepted.
-    fn push(t: &mut Tracker, gap: u64, target: [u8; 32]) {
+    pub(crate) fn push(t: &mut Tracker, gap: u64, target: [u8; 32]) {
         let tip = *t.tip();
         let h = Header { prev_block_hash: t.tip_id(), height: tip.height + 1, timestamp: tip.timestamp + gap, difficulty_target: target, ..tip };
         let id = block_id(&h);

@@ -153,7 +153,7 @@ export interface Status extends FeeContext {
   syncStage: string;
   peers: number | null;
   /** Optional server features; missing on older servers. */
-  features?: { price?: boolean; push?: boolean; assets?: boolean; media?: boolean; headers?: boolean; nativeSend?: boolean; nativeActions?: boolean; publish?: boolean };
+  features?: { price?: boolean; push?: boolean; assets?: boolean; media?: boolean; headers?: boolean; nativeSend?: boolean; nativeActions?: boolean; publish?: boolean; slotProofs?: boolean };
   /** App versions the server announces (see backend config). */
   app?: { latest?: string | null; min?: string | null };
 }
@@ -349,7 +349,7 @@ export function createApi(baseUrl: string, _installId = '') {
       const ok =
         r.address === address &&
         Array.isArray(r.utxos) &&
-        r.utxos.every((u) => u && isCount(u.slotIndex) && isCount(u.value) && typeof u.creationId === 'string' && /^\d+$/.test(u.creationId)) &&
+        r.utxos.every((u) => u && isCount(u.slotIndex) && isCount(u.value) && typeof u.creationId === 'string' && /^(0|[1-9]\d{0,19})$/.test(u.creationId)) &&
         new Set(r.utxos.map((u) => u.slotIndex)).size === r.utxos.length &&
         isCount(r.balance) &&
         r.balance === r.utxos.reduce((sum, u) => sum + u.value, 0);
@@ -426,6 +426,21 @@ export function createApi(baseUrl: string, _installId = '') {
     publishStatus: async (txid: string) => {
       const r = await request<PublishStatus>(`/v1/publish/${txid}`);
       return check(r, isPublishStatus(r, txid));
+    },
+    /**
+     * Coin proofs for sorted, unique slot indices: one proof per node-sized
+     * piece. Only the shape is checked here; the core checks each proof
+     * against a header the phone checked itself (core/src/slot_proof.rs).
+     */
+    slotProofs: async (indices: number[]) => {
+      const r = await request<{ proofs: unknown[]; rest?: number[] }>('/v1/slots/proof', { method: 'POST', body: JSON.stringify({ indices }) }, 60_000);
+      const ok =
+        Array.isArray(r.proofs) &&
+        r.proofs.length >= 1 &&
+        r.proofs.length <= indices.length &&
+        (r.rest === undefined || (Array.isArray(r.rest) && r.rest.length < indices.length && r.rest.every(isCount))) &&
+        r.proofs.every((p) => !!p && typeof p === 'object' && Array.isArray((p as { slots?: unknown }).slots));
+      return check(r, ok);
     },
     /** Raw headers from `from`, for the core to check (never trusted as given). */
     headers: async (from: number, count = HEADERS_PAGE) => {

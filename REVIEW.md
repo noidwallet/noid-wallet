@@ -208,6 +208,59 @@ The phone verifies the server's chain of block headers itself.
   checkpoint trust equivalent to the app's own trust (it is shipped in the
   same signed APK)? Anything in the reorg handling a server could abuse?
 
+## Coin proofs (phase 2, off until a Parano1d release has `getSlotProof`)
+
+- Parano1d added `paranoid_getSlotProof` after v2.1.0 (upstream 757f8d8,
+  unchanged at e6d324f): a Merkle multiproof that some State slots hold
+  exactly the listed coins in the State committed by one block header.
+  `backend/src/proofs.ts` probes for it and turns the feature on by itself
+  once the node offers it; until then the app says coin proofs are not
+  available.
+- `core/src/slot_proof.rs` checks each proof against a header the phone
+  checked itself (block id, height, State root, depth), rebuilds the root
+  from the slots and siblings, and refuses anything else. A proof must be
+  for one of the newest blocks the phone holds (at most `MAX_PROOF_LAG` = 2
+  below its tip; the node proves at its tip); an older one, or one for a
+  competing block at the tip, gives no verdict.
+  `app/src/lib/coinProofs.ts` counts a coin as proven only when amount,
+  creation id and owner all match the server's list, once the proof's block
+  counts as checked, for up to 30 minutes per proof (the previous proof
+  keeps counting while a re-proof's block waits). A coin the proof
+  contradicts that the server keeps listing raises a warning; one that
+  vanishes is remembered and proven again if it is listed again. Still
+  contradicted and still listed after a fresh list is a lie; vanished again
+  is a strike (a reorg can briefly bring a spent coin back once), and the
+  next contradiction is a lie.
+- What it proves: a coin shown as proven is in the State of a recent block
+  the phone checked. A server that lists a made-up coin or a wrong amount
+  gets a warning, or the coin shows as not proven (a server can withhold
+  proofs). A softer notice that the balance includes unverified coins
+  comes after 3 rounds either for one coin (covered by an answer and still
+  unproven, counted per coin, so other coins' progress or hiding it for a
+  round doesn't reset it) or for the wallet (3 rounds in a row with a
+  failed request, a covered coin without a verdict, or a contradicted coin
+  vanishing; only a clean round resets it, so a new slot or creation id for
+  a made-up coin each round doesn't dodge it). Coins the server defers to a
+  later request don't count, but only when deferring was needed (four full
+  pieces by the server's 128-slot and 8-segment rules); otherwise they count
+  as unanswered. What
+  it does not prove: that the server listed all of an address's coins, and
+  balance and Send still use the server's list. The app says so.
+- Known limit: a server that stops sending new headers leaves fresh proofs
+  "waiting" (their block never gets deep enough), which is not counted as
+  unproven, so the stuck notice doesn't fire. Nothing counts as proven that
+  way, and the chain screen's own notice for a stale tip (`STALE_AFTER_MS`,
+  30 minutes) covers it.
+- Tests against upstream code: `tools/headers-check` (hashes, sibling
+  counts and roots against `noid_chain` v2.1.0) and `tools/slot-proof-check`
+  (proofs built and serialized the way the node's `getSlotProof` does at
+  e6d324f, over live, empty, native and mined-coin slots at mainnet depth,
+  verified by the phone's code; 18 kinds of change refused). The server's
+  proof route is also tested over a real socket (a big wallet's pieces, a
+  phone that hangs up).
+  `backend/test/fixtures/slot-proof-upstream.json` carries one such node
+  answer through the server's own parsing.
+
 ## Token and NFT sends (1.2)
 
 - `backend/src/native.ts`: `POST /v1/native/prepare` asks the node's

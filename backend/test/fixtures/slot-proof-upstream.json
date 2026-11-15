@@ -1,0 +1,58 @@
+{
+  "about": "Parano1d getSlotProof answer built by upstream code (tools/slot-proof-check), and the same proof as the wallet server must forward it.",
+  "forwarded": {
+    "block_hash": "bd90c98cb022c37f309a9076e7d278255274521f1fdad74f37725c6e62014a42",
+    "height": 279370,
+    "log_slots": 4,
+    "siblings": [
+      "8166d2461875a4499652a39d38d7c49098348361d93addfcad1e8ad29e8a7042",
+      "8166d2461875a4499652a39d38d7c49098348361d93addfcad1e8ad29e8a7042",
+      "8166d2461875a4499652a39d38d7c49098348361d93addfcad1e8ad29e8a7042",
+      "8166d2461875a4499652a39d38d7c49098348361d93addfcad1e8ad29e8a7042",
+      "06c5635e1d85c5e5ae05eeddbb1ef793419d2f4a0ec5902dbd5184632ce651b1",
+      "06c5635e1d85c5e5ae05eeddbb1ef793419d2f4a0ec5902dbd5184632ce651b1",
+      "06c5635e1d85c5e5ae05eeddbb1ef793419d2f4a0ec5902dbd5184632ce651b1",
+      "06c5635e1d85c5e5ae05eeddbb1ef793419d2f4a0ec5902dbd5184632ce651b1"
+    ],
+    "slots": [
+      {
+        "creation_id": "9223372036855055175",
+        "empty": false,
+        "owner": "o1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusqdmma3g",
+        "slot_index": 1,
+        "value": 250000000
+      },
+      {
+        "creation_id": "2",
+        "empty": false,
+        "owner": "o1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusqdmma3g",
+        "slot_index": 6,
+        "value": 7400
+      },
+      {
+        "creation_id": "0",
+        "empty": true,
+        "owner": "",
+        "slot_index": 9,
+        "value": 0
+      },
+      {
+        "creation_id": "4611686018427387905",
+        "empty": false,
+        "owner": "o1pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyyswnhawl",
+        "slot_index": 12,
+        "value": 0
+      }
+    ],
+    "state_root": "c3cd12e96708a6013ce6e1f9585f22805270349d388bbc9ff32433129668558a"
+  },
+  "header_hex": "0000000000000000000000000000000000000000000000000000000000000000c3cd12e96708a6013ce6e1f9585f22805270349d388bbc9ff32433129668558a00000000000000000000000000000000000000000000000000000000000000000076886a000000004a4304000000000000000000000000000000000000000000000000000000000000000000000000000a6e000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000400000003000000000000000200000000000000",
+  "node_answer": "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"block_hash\":\"bd90c98cb022c37f309a9076e7d278255274521f1fdad74f37725c6e62014a42\",\"height\":279370,\"log_slots\":4,\"siblings\":[\"8166d2461875a4499652a39d38d7c49098348361d93addfcad1e8ad29e8a7042\",\"8166d2461875a4499652a39d38d7c49098348361d93addfcad1e8ad29e8a7042\",\"8166d2461875a4499652a39d38d7c49098348361d93addfcad1e8ad29e8a7042\",\"8166d2461875a4499652a39d38d7c49098348361d93addfcad1e8ad29e8a7042\",\"06c5635e1d85c5e5ae05eeddbb1ef793419d2f4a0ec5902dbd5184632ce651b1\",\"06c5635e1d85c5e5ae05eeddbb1ef793419d2f4a0ec5902dbd5184632ce651b1\",\"06c5635e1d85c5e5ae05eeddbb1ef793419d2f4a0ec5902dbd5184632ce651b1\",\"06c5635e1d85c5e5ae05eeddbb1ef793419d2f4a0ec5902dbd5184632ce651b1\"],\"slots\":[{\"creation_id\":9223372036855055175,\"empty\":false,\"owner\":\"o1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusqdmma3g\",\"slot_index\":1,\"value\":250000000},{\"creation_id\":2,\"empty\":false,\"owner\":\"o1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5z5tpwxqergd3c8g7rusqdmma3g\",\"slot_index\":6,\"value\":7400},{\"creation_id\":0,\"empty\":true,\"owner\":\"\",\"slot_index\":9,\"value\":0},{\"creation_id\":4611686018427387905,\"empty\":false,\"owner\":\"o1pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyyswnhawl\",\"slot_index\":12,\"value\":0}],\"state_root\":\"c3cd12e96708a6013ce6e1f9585f22805270349d388bbc9ff32433129668558a\"}}",
+  "upstream_rev": "e6d324ff70fa7d1da9965ba4221ad72c4aebc2e3",
+  "wanted": [
+    1,
+    6,
+    9,
+    12
+  ]
+}

@@ -36,6 +36,9 @@ const ALLOWED = new Set([
   // Both read only.
   "getBlock",
   "verifyReceipt",
+  // Coin proofs (Parano1d main 757f8d8, not yet released): read-only Merkle
+  // proofs of current State slots, checked by the phone (proofs.ts).
+  "getSlotProof",
 ] as const);
 
 export type RpcMethod = typeof ALLOWED extends Set<infer T> ? T : never;

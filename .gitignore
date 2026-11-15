@@ -2,6 +2,7 @@
 core/target/
 tools/headers-check/target/
 tools/receipt/target/
+tools/slot-proof-check/target/
 headers*.jsonl
 # Node / Expo
 node_modules/

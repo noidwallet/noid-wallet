@@ -1,0 +1,25 @@
+[package]
+name = "slot-proof-check"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Checks the phone's coin-proof verification (core/src/slot_proof.rs) against proofs built and serialized by Parano1d's own getSlotProof code."
+publish = false
+
+# Host-only tool, kept out of the core's workspace (noid_chain links libmdbx).
+# Pinned to Parano1d main at the newest commit with getSlotProof (not yet in a
+# release): move the pin to the release tag once it ships.
+[workspace]
+resolver = "2"
+
+[dependencies]
+noid_mobile_core = { path = "../../core" }
+noid_chain = { git = "https://github.com/ignotusnemo/parano1d", rev = "e6d324ff70fa7d1da9965ba4221ad72c4aebc2e3" }
+noid_rpc = { git = "https://github.com/ignotusnemo/parano1d", rev = "e6d324ff70fa7d1da9965ba4221ad72c4aebc2e3" }
+noid_tx = { git = "https://github.com/ignotusnemo/parano1d", rev = "e6d324ff70fa7d1da9965ba4221ad72c4aebc2e3" }
+noid_poseidon2b = { git = "https://github.com/ignotusnemo/parano1d", rev = "e6d324ff70fa7d1da9965ba4221ad72c4aebc2e3" }
+hex = "0.4"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
