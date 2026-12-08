@@ -12,7 +12,8 @@ import { claimFee, freshGiftIndex, newGiftRecord, pickGiftIndex } from '@/lib/gi
 import { GIFT_THEMES, MAX_GIFT_FROM, MAX_GIFT_MESSAGE, type GiftTheme } from '@/lib/links';
 import { useArmed, useHardwareBack } from '@/lib/nav';
 import { fiat } from '@/lib/safety';
-import { executeSend, FeeChanged, hasUnresolvedSend, overrideRefusals, planSend, RefusedButSpent, SubmitUnknown, type Stage } from '@/lib/send';
+import { executeSend, FeeChanged, hasUnresolvedSend, planSend, RefusedButSpent, SubmitUnknown, type Stage } from '@/lib/send';
+import { RefusedOverride } from '@/components/RefusedOverride';
 import { walletFeeLabel } from '@/lib/walletFee';
 import { storage, type GiftRecord } from '@/lib/storage';
 import { useWallet } from '@/state/wallet';
@@ -146,7 +147,7 @@ export default function NewGift() {
         setPlan(e.newPlan);
         setError(`The network fee is now ${formatNoid(e.newPlan.fee)} NOID. Review and confirm again.`);
       } else {
-        setRefusedFor(e instanceof RefusedButSpent && e.missing ? plan : null);
+        setRefusedFor(e instanceof RefusedButSpent && e.missing && !e.sameRecipient ? plan : null);
         setError((e as Error).message);
       }
       setStep('review');
@@ -199,11 +200,9 @@ export default function NewGift() {
         </Banner>
         {error ? <Banner tone="danger">{error}</Banner> : null}
         {refusedBlock && w.meta ? (
-          <Button
-            title="I checked Activity: allow this payment"
-            kind="secondary"
-            onPress={() => {
-              if (w.meta) overrideRefusals(w.meta.address);
+          <RefusedOverride
+            what="payment"
+            onAllowed={() => {
               setRefusedFor(null);
               setError(null);
             }}

@@ -10,6 +10,7 @@ import { makeNameOf, when } from '@/components/TxRow';
 import { Banner, Body, Button, Field, IconAction, Screen, toast } from '@/components/ui';
 import { formatNoid, parseNoid } from '@/lib/amount';
 import { copyText, useCopied } from '@/lib/clip';
+import { blockChecked, useChain } from '@/lib/chain';
 import { LINK_BASE } from '@/lib/config';
 import { MAX_NOTE, payLink } from '@/lib/links';
 import { go, useHardwareBack } from '@/lib/nav';
@@ -24,6 +25,7 @@ const WATCH_MS = 6_000;
 
 export default function Request() {
   const w = useWallet();
+  const chain = useChain();
   const copied = useCopied();
   const [amountText, setAmountText] = useState('');
   // Currency text that can't be turned into an amount (see AmountField).
@@ -62,6 +64,10 @@ export default function Request() {
   // Not while the wallet is re-locked: the lock screen covers this one.
   const watching = status?.status === 'waiting' && !w.paused;
   const paidTxid = status && status.status !== 'waiting' ? status.item.txid : null;
+  // Is the block the server names one the phone's own chain check knows? (true, false, or null: not checked yet)
+  const paidChecked = status?.status === 'paid' && chain.info ? blockChecked(status.item.height, status.item.blockHash) : null;
+  // Servers without the headers feature give the phone nothing to check blocks against.
+  const canCheck = !!w.status?.features?.headers;
   const outcome = status && status.status !== 'waiting' ? `${status.status}:${status.item.txid}` : null;
 
   const refresh = w.refresh;
@@ -115,10 +121,25 @@ export default function Request() {
         header={{ title: 'Payment request', back: () => setMade(null) }}
         footer={<Button title="Share as image" icon="image" busy={sharing} onPress={shareImage} />}
       >
-        {status?.status === 'paid' ? (
+        {status?.status === 'paid' && paidChecked === true && canCheck ? (
           <Banner tone="success" icon="check">
             Paid ✓ {formatNoid(status.item.amount)} NOID
-            {status.item.counterparty ? ` from ${nameOf(status.item.counterparty)}` : ''} · {when(status.item.time)}
+            {status.item.counterparty ? ` from ${nameOf(status.item.counterparty)}` : ''} · {when(status.item.time)}. Reported by your wallet
+            server, in a block on the chain your phone checked.
+          </Banner>
+        ) : status?.status === 'paid' && paidChecked === false ? (
+          <Banner tone="danger" icon="warning">
+            Your wallet server reports a payment of {formatNoid(status.item.amount)} NOID, but in a block your phone’s own chain check does
+            not know. Do not hand anything over. See Settings, Chain check.
+          </Banner>
+        ) : status?.status === 'paid' ? (
+          // The server's word so far: green only once the phone knows the block.
+          <Banner tone="warn" icon="clock">
+            Your wallet server reports {formatNoid(status.item.amount)} NOID
+            {status.item.counterparty ? ` from ${nameOf(status.item.counterparty)}` : ''} · {when(status.item.time)}.{' '}
+            {canCheck
+              ? 'Your phone has not checked that block yet. Paid ✓ will mean the block is real, which is more than now but still not proof that the payment is in it.'
+              : 'This wallet server does not let your phone check blocks, so this is its word only.'}
           </Banner>
         ) : status?.status === 'different' ? (
           <Banner tone="warn" icon="warning">
@@ -128,7 +149,8 @@ export default function Request() {
           </Banner>
         ) : (
           <Banner tone="neutral" icon="clock">
-            Waiting for payment. This turns to Paid ✓ by itself. A screenshot from the payer is not proof: wait for it here.
+            Waiting for payment. This updates by itself. A screenshot from the payer is not proof: wait for it here. What shows here is
+            reported by your wallet server{canCheck ? ', and turns to Paid ✓ once your phone has checked the block' : ''}.
           </Banner>
         )}
         {paidTxid ? (

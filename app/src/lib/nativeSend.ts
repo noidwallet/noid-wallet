@@ -4,11 +4,13 @@
 //
 // The same safety rules as NOID payments (lib/send.ts): the transfer is saved
 // before it is sent and only ever re-sent as the identical bytes; a refusal
-// is remembered so the next spend must reuse one of its NOID coins; a fee
+// is remembered so the next spend must reuse one of its NOID coins (and is
+// never forgotten because a later one was accepted); a fee
 // that changed after review is never charged silently.
 import { ApiError, type Api, type NativePrepareBody } from './api';
 import type { BuiltNativeSend, NativeSendRequest, NativeSendReview, NativeTransfer, Utxo } from './core';
-import { checkRefusals, clearRefusals, feeLooksWrong, hasUnresolvedSend, noteRefused, RefusedButSpent, SubmitUnknown, type Stage } from './send';
+import { checkRefusals, feeLooksWrong, hasUnresolvedSend, noteRefused, RefusedButSpent, repeatReasons, RepeatUnconfirmed, SubmitUnknown, type Stage } from './send';
+import { checkJournal } from './sentJournal';
 import type { PendingTx } from './storage';
 import { NATIVE_WALLET_FEE } from './walletFee';
 
@@ -86,6 +88,8 @@ export interface NativeSendOpts {
   reviewed: NativeSendReview;
   /** Shown in Activity: "30 NEMO", "Cool Cats #3". */
   itemLabel: string;
+  /** The user ticked "I mean to send to this address again" on the review (send.repeatReasons). */
+  acknowledgedRepeat?: boolean;
   onStage?: (stage: Stage, attempt: number) => void;
   knownBlockId?: (height: number) => string | null;
   /** Test hooks. */
@@ -123,14 +127,18 @@ export async function executeNativeSend(c: NativeSendOpts): Promise<{ built: Bui
     }
     const utxos = c.utxos ? await c.utxos() : (await c.api.utxos(c.address)).utxos;
     try {
-      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, undefined, noidIds);
+      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, undefined, noidIds, c.transfer.recipient, c.pending);
+      checkJournal(c.address, c.transfer.recipient, Date.now(), b.parentHeight);
+      const repeats = repeatReasons(c.address, c.transfer.recipient, c.pending, utxos, Date.now(), b.parentHeight);
+      if (!c.acknowledgedRepeat && repeats.length) throw new RepeatUnconfirmed(repeats);
     } catch (e) {
-      if (!(e instanceof RefusedButSpent)) throw e;
+      // Only the two plain cases get the token wording; the others carry their own text.
+      if (!(e instanceof RefusedButSpent) || !e.plain) throw e;
       throw new RefusedButSpent(
         e.missing,
         e.missing
-          ? 'Your last send was reported as refused, but the NOID it used is no longer in your balance. It may have gone through. Check Activity before sending again.'
-          : 'Your last send was refused a short while ago. To be safe, the next one must reuse the same NOID, and the transfer your server prepared doesn’t. Try again in a few minutes, or in a few hours at most.',
+          ? 'Your last send was reported as refused, but the NOID it used is no longer in your balance. It may have gone through. Ask the recipient before sending again.'
+          : 'Your last send was refused a short while ago. To be safe, the next one must reuse the same NOID, and the transfer your server prepared doesn’t. Try again in a few minutes; if it keeps happening, in about 12 hours.',
       );
     }
 
@@ -158,14 +166,14 @@ export async function executeNativeSend(c: NativeSendOpts): Promise<{ built: Bui
       await c.api.submit(built.intentHex, built.txid);
     } catch (e) {
       if (!(e instanceof ApiError) || e.ambiguous) throw new SubmitUnknown(built.txid);
+      // Remembered first: a failed file write below must not lose the refusal.
+      noteRefused(c.address, noidSlots, b.parentHeight, { ids: noidIds, to: c.transfer.recipient, txid: built.txid, item: c.itemLabel });
       await c.discard(built.txid);
-      noteRefused(c.address, noidSlots, b.parentHeight, { ids: noidIds });
       lastError = e;
       if (!e.retryable) throw e;
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       continue;
     }
-    clearRefusals(c.address, { slots: noidSlots, ids: noidIds });
     const sent: PendingTx = { ...record, state: 'submitted' };
     await c.record(sent);
     return { built, pending: sent };

@@ -55,8 +55,8 @@ cd backend && npm ci && npm test
     then `validate_paged_spend` on the result before it leaves the core.
 - `core/src/fees.rs`: port of the consensus minimum fee.
 - `core/src/api.rs`: JSON boundary to the app. Secrets arrive as hex in
-  `Zeroizing` strings and never leave except where the user asks (backup,
-  gift links).
+  `Zeroizing` strings and leave the core only when a wallet is made
+  (`generateSecret`, `photoKey`) and for gift links (`giftKey`).
 - `core/src/android.rs`: JNI entry point.
 
 ## 2. Secrets on the phone
@@ -90,10 +90,83 @@ fees, or withhold transactions; it can't spend. Defences in
   a fresh creation ID and a spend is bound to the exact one (noid_chain
   `state.rs`), so a coin paid into the slot of a refused one never counts as
   it. Records spent by collections, mints and burns are compared the same
-  way (a token or NFT send always spends NOID coins as well). Only when the refused coins have vanished can the user
-  override, after checking Activity. Known gap: the guard covers 12 h or the
-  server's reported height, so if blocks slowed to over ~2.5 min on average a
-  hidden refused payment could still confirm after it lapses.
+  way (a token or NFT send always spends NOID coins as well). From 1.3.2:
+  - A refused coin is also compared by value where the refusal knows it
+    (plain payments). The value is the server's word, and a coin listed with
+    another value is not the coin the phone signed for.
+  - A refusal is never forgotten or set aside because the server accepted a
+    later payment sharing a coin; it stays guarded until it lapses. Before, a
+    server could accept a payment it knew could never be mined, call it dead
+    later, and be left with two valid payments sharing no coin.
+  - A new transaction that doesn't reuse a coin of a live refusal is judged
+    by why (`checkRefusals`), after it was built and before it is saved or
+    sent:
+    - A coin of the refused one is held by another saved transaction that
+      has not settled: one to the same address waits (so does any
+      transaction that pays nobody, after a refused one that paid nobody);
+      others go ahead.
+    - A coin of it was spent by a transaction of this phone the server
+      called confirmed, and no coin is unexplained: allowed.
+    - All its coins are still there: refused. A plain payment's plan is
+      steered to one of them first (`steerToRefused`, which can only leave
+      larger coins out, so some amounts fail until the coins are combined);
+      token, NFT and action plans come from the server and are only judged.
+    - A coin is gone and nothing this phone sent explains it: when the
+      refused one was a payment to the same address, the new one is not
+      sent until the refusal lapses; anything else needs the phone lock and
+      an explicit choice (`RefusedOverride`), and the refusal is kept, only
+      marked. Activity is the server's word and is no longer offered as a
+      way to settle it.
+  - The refusal is written down before the dead record is discarded.
+  - Refusals saved by 1.3.1 don't say whom they paid. They wait like a
+    same-address one while their coin is held, and count for any address in
+    the reminder below; with an unexplained missing coin they can be
+    overridden for any address, as in 1.3.1.
+  Known gaps: the guard covers 12 h or the server's reported height (capped
+  at 7 days, so a server naming an absurd height can't make it permanent),
+  so if blocks slowed to over ~2.5 min on average a hidden refused payment
+  could still confirm after it lapses. A failed file write is not retried: a
+  refusal or journal change then lives in memory only and is lost when the
+  app restarts.
+- "Confirmed" is the server's word too. From 1.3.2 the phone keeps its own
+  journal of payments the server called confirmed, for as long as they could
+  still be mined (`app/src/lib/sentJournal.ts`, same lifetime rule,
+  `txLife.ts`):
+  - If one of its coins is listed again as the same coin on two refreshes
+    at least 5 minutes apart (and on every refresh between), it becomes a
+    refusal; a replaced block shows the coin for a moment on an honest
+    chain. If the coin is gone again and the server lists the payment once
+    more, the journal guards it again and that refusal is withdrawn, in
+    that order on disk.
+  - Home and Activity show every journal payment that the history they
+    have loaded lacks, and say so when the server no longer backs it.
+  - A second payment to the same address (or the same collection, mint or
+    burn) is not sent when the server's own answers no longer back its
+    "confirmed": a history that reaches the payment's block leaves it out,
+    or `/v1/tx` no longer calls it confirmed (either one counts at once if
+    the history had listed it before, otherwise from 10 minutes after the
+    server said "confirmed"), or nothing has backed it at all for those 10
+    minutes. A payment further down than the newest history page (a busy
+    wallet), or any while the history can't be loaded, is asked about with
+    `/v1/tx`: up to five per refresh, each at most every 5 minutes once
+    the server has answered.
+  - A payment shown as sent that turns out dead stays in Activity as failed.
+- Before a payment, a token or NFT send, a collection, a mint or a burn is
+  saved or sent, the phone lists what it already signed for the same address
+  (or, for the last three, the same action: `actionKey`, which is any new
+  collection, the same NFTs into the same collection, or a burn of the same
+  token) that could still be
+  mined: pending, called confirmed, or refused with its money gone
+  (`repeatReasons`). The review shows them and the send needs a tick;
+  without it the send is refused in `send.ts`, `nativeSend.ts` and
+  `nativeActions.ts`, not only in the screen. This is the remaining limit:
+  a server that fakes "confirmed" or "accepted" consistently, for the
+  payment itself or for another payment that reused the coin of a refused
+  one, looks exactly like an honest one. The phone then warns and asks, but
+  can't prove either way without slot proofs. Gift cards are outside this:
+  each attempt funds a new gift address, so a refused funding that the
+  server kept and a second one can both be mined; both gifts stay in the
+  gift list and can be taken back.
 - Server answers are checked before use (whole, non-negative amounts; a coin
   list that adds up to the balance) and the server's own error text is never
   shown; the app shows its own (`app/src/lib/api.ts`).
@@ -101,15 +174,30 @@ fees, or withhold transactions; it can't spend. Defences in
   and within 50% of an anchor price kept on the phone, which follows the
   market at most once a day; a far-off price must hold for 24 h first
   (`app/src/lib/priceGuard.ts`). A server could still walk the price down by
-  half a day. The review screen always
-  shows the NOID amount and warns when a payment is half the balance or more.
+  half a day. From 1.3.2 the first anchor for a currency is set only when the
+  server's NOID price in US dollars is within 1.5 times (either way) of the
+  one the phone fetches from CoinPaprika itself, and the currency's exchange
+  rate is within two times of a rough rate built into the app (`fxBounds.ts`, refreshed
+  each release); until then amounts can't be typed in that currency. Whether
+  a price is the phone's own is decided in the app, never by the price's
+  `source` text. Exchange rates still come only from the server, so the
+  first value can be off by up to 1.5 times on the dollar price and 2 times
+  on the rate, 3 times together. If CoinPaprika has no recent NOID quote or
+  can't be reached, amounts can't be typed in a new currency. Anchors are kept when a wallet is removed. An anchor follows the market only while its currency is in use; one older than two days is cross-checked again like a first value (falling back to the old rules when the phone can't get its own price), so a currency picked again after a big move isn't stuck. A value more than 50% off a recent anchor (a real big move) is also believed at once when the phone's own price agrees. Every cross-checked anchor is set at the value the phone's own price gives, not the server's, so the cross-check's leeway can't be stacked on the 50% band later. The review screen
+  always shows the NOID amount and warns when a payment is half the balance
+  or more.
 - Release builds talk to servers over https only.
 - Fee sanity cap (`feeLooksWrong`); a fee that changes after review is never
   paid silently (`FeeChanged`).
 - The wallet fee address and rates are constants in the signed app
   (`app/src/lib/walletFee.ts`), never taken from the server.
 - Address-poisoning warnings: first-time and look-alike addresses
-  (`app/src/lib/safety.ts`).
+  (`app/src/lib/safety.ts`). An address counts as paid once its payment
+  reached the network, also when that happened in the background after a
+  lost reply (1.3.2). Adding or removing a contact on the Contacts screen
+  takes the phone lock (naming the address just paid, on the "sent" screen,
+  does not), and a contact this phone has never paid still gets the
+  first-time warning in both send flows (1.3.2).
 
 ## 4. Backend
 
@@ -319,13 +407,20 @@ The phone verifies the server's chain of block headers itself.
 
 - Privacy: the server sees which addresses a phone asks about and its IP.
 - The server reports balances, coins and history. The app checks shapes,
-  sums and its own records (a payment the server calls "confirmed" is only
-  forgotten once its coins are gone from the coin list), but cannot yet prove
-  what the chain holds. A request's "Paid" mark comes from that history.
+  sums and its own records (section 3: the journal of payments it signed),
+  but cannot yet prove what the chain holds. A request's "Paid" mark comes
+  from that history; from 1.3.2 it turns green only once the block the
+  server names is on the chain the phone checked (and only while the server
+  in use has the headers feature), and says "reported by your wallet server" either way. That still does not prove the payment is in the
+  block.
 - The network fee comes from server-reported load figures. Both the app and
-  the core refuse a fee above the consensus minimum at full load plus 0.02
-  NOID, and the core refuses any wallet-fee output that differs from the
-  built-in address and rule.
+  the core refuse a fee above the larger of the consensus minimum at full
+  load and a busy relay floor of 0.1 NOID, plus 0.02 NOID: 0.12 NOID for an
+  ordinary payment (`max_network_fee`, `feeLooksWrong`). A server can
+  therefore make a payment cost up to about 0.12 NOID in network fees where
+  about 0.01 would do; the fee is shown on review and goes to miners. The
+  core refuses any wallet-fee output that differs from the built-in address
+  and rule.
 - "NOID received" notifications are displayed by Android with text written by
   the official backend (only it holds the Firebase credentials). Incoming
   tokens and NFTs (from 1.2) get a fixed "Token incoming" / "NFT incoming"
@@ -339,11 +434,16 @@ The phone verifies the server's chain of block headers itself.
 - The app lock is enforced by the app; the secret is stored with
   expo-secure-store (Android Keystore encryption) without per-use
   authentication. Copies of the secret passed through the JSON bridge are not
-  wiped from Java/JS memory.
+  wiped from Java/JS memory, and neither are the Rust-side copies of secrets
+  the core hands back (a new secret, a Photo Key, a gift secret:
+  `core/src/api.rs`).
 - Photo Key refuses TIFF files with JPEG compression and checks every JPEG
   twice (fast and plain decoder) for portability.
 - The NOID price can come from CoinPaprika directly from the phone when the
-  server is blocked. Like the server's price it converts typed currency
+  server is blocked, and the phone asks CoinPaprika to cross-check the first
+  price of a currency (section 3; at most every two minutes until that
+  currency has an anchor). CoinPaprika sees the phone's IP
+  address and nothing about the wallet. Like the server's price it converts typed currency
   amounts only when fresh and passing the guard above; "≈" values hide after
   an hour.
 - Android 7+ on 64-bit phones only.

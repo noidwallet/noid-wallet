@@ -11,11 +11,13 @@ import { formatNoid } from '@/lib/amount';
 import type { PublishStatus } from '@/lib/api';
 import { knownBlockId } from '@/lib/chain';
 import type { NativeAction, NativeActionReview } from '@/lib/core';
-import { ActionFeeChanged, executeNativeAction } from '@/lib/nativeActions';
+import { ActionFeeChanged, actionKey, executeNativeAction } from '@/lib/nativeActions';
 import { goHome, go, useArmed, useHardwareBack } from '@/lib/nav';
 import { keepPicture, publishQueue } from '@/lib/publishStore';
 import { fiat } from '@/lib/safety';
-import { overrideRefusals, RefusedButSpent, SubmitUnknown, type Stage } from '@/lib/send';
+import { RefusedButSpent, repeatReasons, RepeatUnconfirmed, SubmitUnknown, type Repeat, type Stage } from '@/lib/send';
+import { RepeatCard } from '@/components/RepeatCard';
+import { RefusedOverride } from '@/components/RefusedOverride';
 import { storage } from '@/lib/storage';
 import { useWallet } from '@/state/wallet';
 import { colors, space, type } from '@/theme';
@@ -52,6 +54,12 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
   const [stage, setStage] = useState<Stage>('preparing');
   const [error, setError] = useState<string | null>(null);
   const [refused, setRefused] = useState(false);
+  // The same collection, mint or burn this phone already signed and that could
+  // still go through (lib/send.ts repeatReasons): doing it again needs a tick.
+  const [repeats, setRepeats] = useState<Repeat[]>(() =>
+    w.meta ? repeatReasons(w.meta.address, null, w.pending, w.utxos, undefined, w.status?.height, actionKey(job.action)) : [],
+  );
+  const [checkedRepeat, setCheckedRepeat] = useState(false);
   const [doneTxid, setDoneTxid] = useState<string | null>(null);
   const [unknownTxid, setUnknownTxid] = useState<string | null>(null);
   const [published, setPublished] = useState<PublishStatus | null>(null);
@@ -132,6 +140,7 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
         action: job.action,
         reviewed: job.review,
         itemLabel: job.itemLabel,
+        acknowledgedRepeat: checkedRepeat,
         knownBlockId,
         onStage: (s) => setStage(s),
         onSent: (built) => {
@@ -174,6 +183,11 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
         );
       } else {
         setRefused(e instanceof RefusedButSpent && e.missing);
+        // Something changed since the review opened: show the reminder and ask again.
+        if (e instanceof RepeatUnconfirmed) {
+          setRepeats(e.reasons);
+          setCheckedRepeat(false);
+        }
         setError((e as Error).message);
       }
       setStep('review');
@@ -236,7 +250,7 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
   }
 
   return (
-    <Screen header={{ title: 'Review', back: onBack }} footer={<Button title={job.verb} disabled={!armed} onPress={confirmAndSend} />}>
+    <Screen header={{ title: 'Review', back: onBack }} footer={<Button title={job.verb} disabled={!armed || (repeats.length > 0 && !checkedRepeat)} onPress={confirmAndSend} />}>
       <Card>
         {job.rows(r).map((row) => (
           <KeyValue key={row.label} label={row.label} value={row.value} mono={!!row.mono} />
@@ -258,13 +272,12 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
         </Text>
       </Card>
       {job.warning ? <Banner tone="warn">{job.warning}</Banner> : null}
+      <RepeatCard action reasons={repeats} checked={checkedRepeat} onToggle={() => setCheckedRepeat((v) => !v)} />
       {error ? <Banner tone="danger">{error}</Banner> : null}
       {refused ? (
-        <Button
-          title="I checked Activity: allow this transaction"
-          kind="secondary"
-          onPress={() => {
-            overrideRefusals(meta.address);
+        <RefusedOverride
+          what="transaction"
+          onAllowed={() => {
             setRefused(false);
             setError(null);
           }}

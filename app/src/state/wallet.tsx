@@ -8,12 +8,14 @@ import { assets } from '@/lib/assets';
 import { createDirectPrice } from '@/lib/directPrice';
 import { emitRelock } from '@/lib/lockEvents';
 import { disablePush, ensurePushChannel, onPushTokenChange } from '@/lib/push';
-import { noteRefused, reconcileOne, setRefusalStore, settleConfirmed } from '@/lib/send';
+import { noteRefusedTx, reconcileOne, resetRefusals, setRefusalStore, settleConfirmed, withdrawRefusal } from '@/lib/send';
+import { journalConfirmed, journalFailed, journalRows, journalToAsk, resetJournal, reviewJournal, setJournalStore, type SentEntry } from '@/lib/sentJournal';
+import { toast } from '@/components/ui';
 import { syncChain } from '@/lib/chain';
 import { actionLabel, clearSentItems, rememberSentItem } from '@/lib/sentItems';
 import { clearPublishQueue, publishQueue } from '@/lib/publishStore';
 import { perNoid } from '@/lib/currencies';
-import { judgePrice, type GuardState } from '@/lib/priceGuard';
+import { farFromAnchor, firstPriceOk, judgePrice, needsCrossCheck, type GuardState } from '@/lib/priceGuard';
 import {
   storage,
   type Contact,
@@ -55,6 +57,11 @@ interface WalletState {
   gifts: GiftRecord[];
   /** Addresses this wallet has sent to: the trusted set for look-alike checks. */
   sentTo: string[];
+  /**
+   * Payments this phone signed that Activity must show whatever the server
+   * says: ones its history leaves out and ones that failed (lib/sentJournal).
+   */
+  journal: SentEntry[];
 }
 
 interface WalletActions {
@@ -138,12 +145,27 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [recipients, setRecipients] = useState<string[]>([]);
   const [gifts, setGifts] = useState<GiftRecord[]>([]);
+  const [journal, setJournal] = useState<SentEntry[]>([]);
   const giftsRef = useRef<GiftRecord[]>([]);
   const backgroundedAt = useRef<number | null>(null);
   const pendingRef = useRef<PendingTx[]>([]);
   const refreshInFlight = useRef(false);
+  /** The display currency right now, also while a refresh started under another one is still running. */
+  const currencyRef = useRef<string | undefined>(undefined);
 
   const api = useMemo(() => createApi(settings.apiUrl, installId), [settings.apiUrl, installId]);
+
+  /** An address this phone's payment reached the network for: trusted by the look-alike check from then on. */
+  const rememberRecipient = useCallback((p: PendingTx) => {
+    if (!(p.kind === 'send' || p.kind === 'token' || p.kind === 'nft') || !p.to) return;
+    const to = p.to;
+    setRecipients((prev) => {
+      if (prev.includes(to)) return prev;
+      const next = [...prev, to];
+      storage.saveRecipients(next);
+      return next;
+    });
+  }, []);
 
   /** Single write path for pending: functional, persisted, never from a stale copy. */
   const updatePending = useCallback((fn: (prev: PendingTx[]) => PendingTx[]) => {
@@ -162,6 +184,8 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         screenLockState().catch(() => 'secure' as LockState),
       ]);
       setRefusalStore({ load: storage.loadRefusals, save: storage.saveRefusals });
+      setJournalStore({ load: storage.loadJournal, save: storage.saveJournal });
+      if (m) setJournal(journalRows(m.address));
       const p = storage.loadPending();
       pendingRef.current = p;
       setPending(p);
@@ -187,6 +211,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         }
       }
       setMeta(m);
+      currencyRef.current = s.currency;
       setSettings(s);
       setInstallId(id);
       setLockState(lock);
@@ -228,22 +253,34 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     refreshInFlight.current = true;
     try {
       const wantPrice = (settings.currency ?? 'none') !== 'none';
-      const [st, coins, hist, px] = await Promise.all([
+      // The first price for a currency is cross-checked with the phone's own
+      // (lib/priceGuard); fetched alongside so it never delays the balance.
+      let needsFirst = false;
+      try {
+        needsFirst = wantPrice && !!settings.currency && needsCrossCheck(storage.loadPriceGuard() as GuardState, settings.currency, Date.now());
+      } catch {
+        needsFirst = wantPrice;
+      }
+      const [st, coins, hist, priced, ownPx] = await Promise.all([
         api.status(),
         api.utxos(meta.address),
         api.history(meta.address).catch(() => null),
         wantPrice
           ? api
               .price()
-              .catch(() => directPrice.get(() => api.fx()))
+              .then((p) => ({ p, own: false }))
+              // Where a price came from is decided here, never by what it says about itself.
+              .catch(() => directPrice.get(() => api.fx()).then((p) => (p ? { p, own: true } : null)))
               .catch(() => null)
           : Promise.resolve(null),
+        needsFirst ? directPrice.get(() => api.fx()).catch(() => null) : Promise.resolve(null),
       ]);
       setStatus(st);
       // The phone checks the server's chain itself, in the background (lib/chain).
       if (st.features?.headers) void syncChain(api, st.height);
       // A failed price check keeps the last good price (it carries its own age),
       // so a value never flickers away mid-typing.
+      const px = priced?.p ?? null;
       if (px) {
         // Typed currency amounts use this price: only if it isn't wildly off
         // the last value this phone trusted (see lib/priceGuard).
@@ -251,13 +288,29 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         const per = perNoid(px, settings.currency);
         if (per !== null && settings.currency) {
           try {
-            const verdict = judgePrice(storage.loadPriceGuard() as GuardState, settings.currency, per, Date.now());
+            const guard = storage.loadPriceGuard() as GuardState;
+            // A first value, a value after days away, or a big move: believed
+            // only if the phone's own NOID price agrees and the exchange rate
+            // is believable (lib/priceGuard). The phone's own price is fetched
+            // here only when a big move calls for it.
+            let firstOk = false;
+            let ownPer: number | undefined;
+            if (needsCrossCheck(guard, settings.currency, Date.now()) || farFromAnchor(guard, settings.currency, per)) {
+              const own = priced?.own ? px : (ownPx ?? (await directPrice.get(() => api.fx()).catch(() => null)));
+              firstOk = firstPriceOk(settings.currency, px.usd, own?.usd ?? null, per);
+              // The same currency value, by the phone's own NOID price.
+              if (firstOk && own) ownPer = per * (own.usd / px.usd);
+            }
+            const verdict = judgePrice(guard, settings.currency, per, Date.now(), firstOk, ownPer);
             storage.savePriceGuard(verdict.next);
             typingOk = verdict.ok;
           } catch {
             typingOk = false;
           }
-        }
+        } else if (settings.currency && settings.currency !== 'none') typingOk = false;
+        // The currency was changed while this refresh was running: this
+        // verdict is about the old one. The next refresh judges the new one.
+        if (currencyRef.current !== settings.currency) typingOk = false;
         setPrice({ ...px, receivedAt: Date.now(), typingOk });
       }
       else if (!wantPrice) setPrice(null);
@@ -272,29 +325,75 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       const liveCoins = new Map(coins.utxos.map((u) => [u.slotIndex, String(u.creationId)]));
       for (const p of pendingRef.current) {
         let next = await reconcileOne(api, p, meta.address).catch(() => p);
+        // The address of a payment that reached the network in the background
+        // (after a lost reply) counts as one you paid, like any other.
+        if (next && next.state === 'submitted' && p.state === 'submitting') rememberRecipient(next);
         // A confirmed payment stays until its coins are gone from the list and
         // the history shows it, so neither a lying server nor index lag can
         // free its coins early (see settleConfirmed).
         if (next?.confirmedAt) {
           const verdict = settleConfirmed(next, liveCoins, listed.has(next.txid), Date.now());
+          // Still listed long after "confirmed": guarded as a refusal.
           if (verdict === 'refuse') {
-            noteRefused(meta.address, next.inputSlots, next.builtAtHeight, {
-              ids: next.inputIds,
-              records: next.recordSlots,
-              recordIds: next.recordIds,
-              scope: next.refusalScope,
-            });
+            noteRefusedTx(meta.address, next);
+            if (next.kind !== 'claim') {
+              journalFailed(meta.address, next);
+              toast('A payment did not go through. See Activity.', 'danger');
+            }
           }
+          // "Confirmed" is the server's word: the phone keeps its own record
+          // for as long as the payment could still be mined (lib/sentJournal).
+          if (verdict === 'drop') journalConfirmed(meta.address, next, listed.has(next.txid));
           if (verdict !== 'keep') next = null;
+        } else if (next === null && p.state === 'submitted' && p.kind !== 'claim') {
+          // It was shown as sent and is dead after all: say so, and keep a
+          // "failed" row in Activity instead of letting it just vanish.
+          journalFailed(meta.address, p);
+          toast('A payment did not go through. See Activity.', 'danger');
         }
         if (next === p) continue;
+        const verdict = next;
         updatePending((prev) => {
-          if (next === null) return prev.filter((x) => x.txid !== p.txid);
+          if (verdict === null) return prev.filter((x) => x.txid !== p.txid);
           // If a send screen dropped this record meanwhile but the network has
-          // it after all, track it again so its coins are never reused.
-          return prev.some((x) => x.txid === p.txid) ? prev.map((x) => (x.txid === p.txid ? next : x)) : [...prev, next];
+          // it after all, track it again so its coins are never reused. A
+          // record the send screen saved meanwhile keeps its own fields: only
+          // what this check found out is laid over it.
+          return prev.some((x) => x.txid === p.txid)
+            ? prev.map((x) =>
+                x.txid === p.txid
+                  ? {
+                      ...x,
+                      state: verdict.state,
+                      ...(verdict.confirmedAt ? { confirmedAt: verdict.confirmedAt } : {}),
+                      ...(verdict.confirmedHeight !== undefined ? { confirmedHeight: verdict.confirmedHeight } : {}),
+                    }
+                  : x,
+              )
+            : [...prev, verdict];
         });
       }
+      // A "confirmed" payment whose coins are listed again was not confirmed:
+      // the next payment must reuse one of its coins (lib/sentJournal).
+      // A journal entry the newest history page does not reach (a busy wallet
+      // pushes it further down), or any while the history can't be loaded:
+      // the server is asked about that transaction directly, a few at a time.
+      const asked = new Map<string, boolean>();
+      for (const txid of journalToAsk(meta.address, hist, Date.now(), st.height)) {
+        const answer = await api.tx(txid).catch(() => null);
+        if (answer) asked.set(txid, answer.status === 'confirmed');
+      }
+      reviewJournal(
+        meta.address,
+        coins.utxos,
+        hist,
+        Date.now(),
+        st.height,
+        (e) => noteRefusedTx(meta.address, e),
+        asked,
+        (e) => withdrawRefusal(meta.address, e.txid),
+      );
+      setJournal(journalRows(meta.address, Date.now(), st.height));
       // Collection and NFT details the server doesn't have yet (lib/publishQueue).
       if (st.features?.publish) void publishQueue.flush(api).catch(() => {});
       setError(null);
@@ -304,7 +403,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       refreshInFlight.current = false;
       setRefreshing(false);
     }
-  }, [api, meta, settings.apiUrl, settings.currency, updatePending]);
+  }, [api, meta, settings.apiUrl, settings.currency, updatePending, rememberRecipient]);
 
   // The server forgets notification subscriptions the app does not renew.
   useEffect(() => {
@@ -359,6 +458,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       updatePending(() => []);
       setHistory([]);
       setUtxos([]);
+      setJournal(journalRows(m.address));
       setLastUpdated(null);
       giftsRef.current = [];
       storage.saveGifts([]);
@@ -401,6 +501,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       gifts,
       // Only what this phone itself sent: server-supplied history could plant
       // an address here and silence the first-payment warning.
+      journal,
       sentTo: [
         ...new Set([
           ...recipients,
@@ -418,6 +519,12 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       async removeWallet() {
         if (meta && settings.pushToken) await disablePush(api, meta.address, settings.pushToken);
         await storage.wipe();
+        // Nothing of the removed wallet may be written back from memory.
+        resetRefusals();
+        setRefusalStore({ load: storage.loadRefusals, save: storage.saveRefusals });
+        resetJournal();
+        setJournalStore({ load: storage.loadJournal, save: storage.saveJournal });
+        setJournal([]);
         clearSentItems();
         clearPublishQueue();
         assets.clear();
@@ -447,6 +554,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       },
       async updateSettings(patch: Partial<Settings>) {
         const s = { ...settings, ...patch };
+        if (patch.currency !== undefined) currencyRef.current = patch.currency;
         await storage.saveSettings(s);
         setSettings(s);
         if (patch.currency === 'none') setPrice(null);
@@ -491,15 +599,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
         if ((p.kind === 'token' || p.kind === 'nft') && p.item) rememberSentItem(p.txid, p.item);
         // Collections, mints and burns: the whole label ("Created collection ...").
         if ((p.kind === 'collection' || p.kind === 'mint' || p.kind === 'burn') && p.item) rememberSentItem(p.txid, actionLabel(p.kind, p.item), { whole: true });
-        if ((p.kind === 'send' || p.kind === 'token' || p.kind === 'nft') && p.to && p.state === 'submitted') {
-          const to = p.to;
-          setRecipients((prev) => {
-            if (prev.includes(to)) return prev;
-            const next = [...prev, to];
-            storage.saveRecipients(next);
-            return next;
-          });
-        }
+        if (p.state === 'submitted') rememberRecipient(p);
         updatePending((prev) => [...prev.filter((x) => x.txid !== p.txid), p]);
       },
       discardPending(txid: string) {
@@ -508,7 +608,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       unlock,
       confirmUser: authenticate,
     }),
-    [loading, meta, settings, api, locked, paused, lockState, status, utxos, pending, history, error, refreshing, price, lastUpdated, contacts, recipients, gifts, refresh, createWallet, unlock, updatePending],
+    [loading, meta, settings, api, locked, paused, lockState, status, utxos, pending, history, error, refreshing, price, lastUpdated, contacts, recipients, gifts, journal, refresh, createWallet, unlock, updatePending, rememberRecipient],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

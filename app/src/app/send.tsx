@@ -34,7 +34,10 @@ import { go, goHandoff, goHome, useArmed, useHardwareBack } from '@/lib/nav';
 import { checkAddress, fiat, groupAddress } from '@/lib/safety';
 import { contactPick, scanResult } from '@/lib/scan';
 import { shownAssets, useAssets } from '@/lib/assets';
-import { executeSend, FeeChanged, hasUnresolvedSend, overrideRefusals, planSend, RefusedButSpent, SubmitUnknown, type Stage } from '@/lib/send';
+import { executeSend, FeeChanged, hasUnresolvedSend, planSend, RefusedButSpent, repeatReasons, RepeatUnconfirmed, SubmitUnknown, type Repeat, type Stage } from '@/lib/send';
+import { RepeatCard } from '@/components/RepeatCard';
+import { RefusedOverride } from '@/components/RefusedOverride';
+
 import { storage } from '@/lib/storage';
 import { maxSendable, WALLET_FEE_TEXT, walletFeeLabel } from '@/lib/walletFee';
 import { useWallet } from '@/state/wallet';
@@ -95,6 +98,11 @@ function NoidSend({
   const [unknownTxid, setUnknownTxid] = useState<string | null>(null);
   const [note, setNote] = useState('');
   const [checkedLookalike, setCheckedLookalike] = useState(false);
+  const [checkedRepeat, setCheckedRepeat] = useState(false);
+  // Payments to this address the phone itself sent and that could still be
+  // mined (set when the review opens): the server calling them confirmed, or
+  // not showing them, proves nothing, so a second one is pointed out first.
+  const [repeats, setRepeats] = useState<Repeat[]>([]);
   const [contactName, setContactName] = useState('');
   const [savedContact, setSavedContact] = useState(false);
   const [fromLink, setFromLink] = useState(initialFromLink);
@@ -169,6 +177,7 @@ function NoidSend({
   const cleanTo = to.trim().toLowerCase();
   const safety = checkAddress(cleanTo, w.contacts, w.sentTo);
   const contactForTo = safety.kind === 'contact' ? safety.name : null;
+
   const tooMuch = !!amount && amount > available;
   const online = !!w.settings.apiUrl && !!w.status && !w.error;
   // Just opened (e.g. from a payment link): the first check hasn't answered yet.
@@ -219,8 +228,10 @@ function NoidSend({
         return;
       }
       setCheckedLookalike(false);
+      setCheckedRepeat(false);
       setShowDetails(false);
-      const { plan } = await planSend(w.api, meta.address, w.pending, amount);
+      const { plan, utxos } = await planSend(w.api, meta.address, w.pending, amount);
+      setRepeats(repeatReasons(meta.address, check.address, w.pending, utxos, undefined, w.status?.height));
       setTo(check.address);
       setPlan(plan);
       setStep('review');
@@ -277,6 +288,7 @@ function NoidSend({
         to,
         amount: plan.amount,
         reviewedFee: plan.fee,
+        acknowledgedRepeat: checkedRepeat,
         onStage: (s) => setStage(s),
       });
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -295,7 +307,13 @@ function NoidSend({
         setError(`The network fee is now ${formatNoid(e.newPlan.fee)} NOID. Review and confirm again.`);
       } else {
         // Only when the refused coins vanished: otherwise the payment can be fixed by waiting.
-        setRefusedFor(e instanceof RefusedButSpent && e.missing ? plan : null);
+        // (Never for the address the refused payment paid: that could pay twice.)
+        setRefusedFor(e instanceof RefusedButSpent && e.missing && !e.sameRecipient ? plan : null);
+        // Something changed since the review opened: show the reminder and ask again.
+        if (e instanceof RepeatUnconfirmed) {
+          setRepeats(e.reasons);
+          setCheckedRepeat(false);
+        }
         setError((e as Error).message);
       }
       setStep('review');
@@ -442,7 +460,7 @@ function NoidSend({
           <Button
             title={`Send ${formatNoid(plan.amount)} NOID`}
             icon="send"
-            disabled={!armed || (safety.kind === 'lookalike' && !checkedLookalike)}
+            disabled={!armed || (safety.kind === 'lookalike' && !checkedLookalike) || (repeats.length > 0 && !checkedRepeat)}
             onPress={confirmAndSend}
           />
         }
@@ -517,7 +535,13 @@ function NoidSend({
           </Card>
         ) : safety.kind === 'new' ? (
           <Banner tone="warn">First time paying this address. Confirm it with the person you are paying.</Banner>
+        ) : safety.kind === 'contact' && !w.sentTo.includes(to) ? (
+          // A saved name is not proof: this phone has never paid this address.
+          <Banner tone="warn">
+            First time paying {safety.name}’s saved address. Check it is still the right one with the person you are paying.
+          </Banner>
         ) : null}
+        <RepeatCard reasons={repeats} checked={checkedRepeat} onToggle={() => setCheckedRepeat((v) => !v)} />
         <Card>
           {plan.walletFee > 0 ? <KeyValue label={walletFeeLabel(plan.amount, plan.walletFee)} value={withFiat(plan.walletFee)} /> : null}
           <KeyValue label="Network fee" value={withFiat(plan.fee)} />
@@ -552,11 +576,9 @@ function NoidSend({
         <Banner tone="danger">Payments can’t be reversed. Check the address and amount.</Banner>
         {error ? <Banner tone="danger">{error}</Banner> : null}
         {refusedBlock ? (
-          <Button
-            title="I checked Activity: allow this payment"
-            kind="secondary"
-            onPress={() => {
-              overrideRefusals(meta.address);
+          <RefusedOverride
+            what="payment"
+            onAllowed={() => {
               setRefusedFor(null);
               setError(null);
             }}

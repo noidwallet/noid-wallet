@@ -22,7 +22,9 @@ import { executeNativeSend, NativeFeeChanged, reviewNativeSend } from '@/lib/nat
 import { go, goHome, useArmed, useHardwareBack } from '@/lib/nav';
 import { checkAddress, fiat, groupAddress } from '@/lib/safety';
 import { contactPick, scanResult } from '@/lib/scan';
-import { hasUnresolvedSend, overrideRefusals, RefusedButSpent, SubmitUnknown, type Stage } from '@/lib/send';
+import { hasUnresolvedSend, RefusedButSpent, repeatReasons, RepeatUnconfirmed, SubmitUnknown, type Repeat, type Stage } from '@/lib/send';
+import { RepeatCard } from '@/components/RepeatCard';
+import { RefusedOverride } from '@/components/RefusedOverride';
 import { storage } from '@/lib/storage';
 import { formatUnits, nftKey, parseUnits, shortId, toBig } from '@/lib/tokenMath';
 import { useWallet } from '@/state/wallet';
@@ -69,6 +71,9 @@ export function NativeSendFlow({
   const [review, setReview] = useState<NativeSendReview | null>(null);
   const [transfer, setTransfer] = useState<NativeTransfer | null>(null);
   const [checkedLookalike, setCheckedLookalike] = useState(false);
+  // Sends to this address the phone already signed (lib/send.ts repeatReasons): a second one needs a tick.
+  const [repeats, setRepeats] = useState<Repeat[]>([]);
+  const [checkedRepeat, setCheckedRepeat] = useState(false);
   const [doneTxid, setDoneTxid] = useState<string | null>(null);
   const [unknownTxid, setUnknownTxid] = useState<string | null>(null);
   const [refusedFor, setRefusedFor] = useState<NativeSendReview | null>(null);
@@ -172,7 +177,9 @@ export function NativeSendFlow({
         t = { kind: 'nft', collectionId: nft.collection, serial: nft.serial, recipient: check.address };
       } else return;
       setCheckedLookalike(false);
+      setCheckedRepeat(false);
       const r = await reviewNativeSend(w.api, meta.address, w.pending, t, undefined, knownBlockId);
+      setRepeats(repeatReasons(meta.address, check.address, w.pending, w.utxos, undefined, w.status?.height));
       setLabel({ ticker: symbol, title: itemTitle, fake });
       setTo(check.address);
       setTransfer(t);
@@ -209,6 +216,7 @@ export function NativeSendFlow({
         transfer,
         reviewed: review,
         itemLabel: what(review),
+        acknowledgedRepeat: checkedRepeat,
         knownBlockId,
         onStage: (s) => setStage(s),
       });
@@ -227,7 +235,12 @@ export function NativeSendFlow({
         setRefusedFor(null);
         setError(`The fees are now ${formatNoid(e.review.noidDebit)} NOID in all. Review and confirm again.`);
       } else {
-        setRefusedFor(e instanceof RefusedButSpent && e.missing ? review : null);
+        setRefusedFor(e instanceof RefusedButSpent && e.missing && !e.sameRecipient ? review : null);
+        // Something changed since the review opened: show the reminder and ask again.
+        if (e instanceof RepeatUnconfirmed) {
+          setRepeats(e.reasons);
+          setCheckedRepeat(false);
+        }
         setError((e as Error).message);
       }
       setStep('review');
@@ -287,7 +300,7 @@ export function NativeSendFlow({
           <Button
             title={`Send ${what(review)}`}
             icon="send"
-            disabled={!armed || (safety.kind === 'lookalike' && !checkedLookalike)}
+            disabled={!armed || (safety.kind === 'lookalike' && !checkedLookalike) || (repeats.length > 0 && !checkedRepeat)}
             onPress={confirmAndSend}
           />
         }
@@ -357,6 +370,11 @@ export function NativeSendFlow({
           </Card>
         ) : safety.kind === 'new' ? (
           <Banner tone="warn">First time sending to this address. Confirm it with the person you are sending to.</Banner>
+        ) : safety.kind === 'contact' && !w.sentTo.includes(to) ? (
+          // A saved name is not proof: this phone has never sent to this address.
+          <Banner tone="warn">
+            First time sending to {safety.name}’s saved address. Check it is still the right one with the person you are sending to.
+          </Banner>
         ) : null}
         <Card>
           <KeyValue label="NOID wallet fee" value={withFiat(review.walletFee)} />
@@ -367,14 +385,13 @@ export function NativeSendFlow({
             these fees are all the NOID it costs.
           </Text>
         </Card>
+        <RepeatCard reasons={repeats} checked={checkedRepeat} onToggle={() => setCheckedRepeat((v) => !v)} />
         <Banner tone="danger">Transfers can’t be reversed. Check the address and what you send.</Banner>
         {error ? <Banner tone="danger">{error}</Banner> : null}
         {refusedFor === review ? (
-          <Button
-            title="I checked Activity: allow this transfer"
-            kind="secondary"
-            onPress={() => {
-              overrideRefusals(meta.address);
+          <RefusedOverride
+            what="transfer"
+            onAllowed={() => {
               setRefusedFor(null);
               setError(null);
             }}

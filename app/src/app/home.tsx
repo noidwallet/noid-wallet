@@ -10,7 +10,7 @@ import { Icon } from '@/components/Icon';
 import { TokenRow } from '@/components/AssetRows';
 import { NftThumb } from '@/components/AssetSheet';
 import { NoidMark } from '@/components/SendPickers';
-import { HistoryRow, makeFiatOf, makeNameOf, PendingRow } from '@/components/TxRow';
+import { HistoryRow, JournalRow, makeFiatOf, makeNameOf, PendingRow } from '@/components/TxRow';
 import { Avatar, Banner, Button, EmptyState, IconAction, IconButton, Link, ListRow, Skeleton, toast } from '@/components/ui';
 import { formatNoid, shortAddress } from '@/lib/amount';
 import Constants from 'expo-constants';
@@ -203,6 +203,10 @@ export default function Home() {
       key: `p-${p.txid}`,
       node: <PendingRow item={p} nameOf={nameOf} fiatOf={fiatOf} hidden={hidden} />,
     })),
+    // What this phone signed and the server's list leaves out, or that failed.
+    ...w.journal
+      .filter((j) => !history.some((h) => h.txid === j.txid) && !pending.some((p) => p.txid === j.txid))
+      .map((j) => ({ key: `j-${j.txid}`, node: <JournalRow item={j} nameOf={nameOf} fiatOf={fiatOf} hidden={hidden} /> })),
     ...history.map((h) => ({
       key: h.txid,
       node: <HistoryRow item={h} nameOf={nameOf} fiatOf={fiatOf} hidden={hidden} />,

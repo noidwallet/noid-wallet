@@ -20,6 +20,8 @@ const INSTALL_ID = 'noid.install.v1';
 const PENDING_FILE = 'pending-v2.json';
 const REFUSALS_FILE = 'refusals-v1.json';
 const PRICE_GUARD_FILE = 'price-guard-v1.json';
+/** Payments this phone signed that the server called confirmed (see lib/sentJournal.ts). */
+const JOURNAL_FILE = 'sent-journal-v1.json';
 const CONTACTS_FILE = 'contacts-v1.json';
 const GIFTS_FILE = 'gifts-v1.json';
 const SNAPSHOT_FILE = 'snapshot-v1.json';
@@ -126,8 +128,12 @@ export interface PendingTx {
   recordIds?: string[];
   /** Which action, for refusals that spent records only ("burn:<token id>"). */
   refusalScope?: string;
+  /** Collections, mints and burns: what it does ("mint:<collection id>"), so the same thing is not done twice unnoticed. */
+  action?: string;
   /** Origin ids of the input coins (same order), so a reused slot number is never mistaken for them. */
   inputIds?: string[];
+  /** Values of the input coins in μNOID as it spends them (same order; plain payments, NOID 1.3.2 and later). */
+  inputValues?: number[];
   outputSlots: number[];
   createdAt: number;
   /**
@@ -136,6 +142,8 @@ export interface PendingTx {
    * seconds), so the payment never vanishes from Activity in between.
    */
   confirmedAt?: number;
+  /** Height of the block the server said it confirmed in. */
+  confirmedHeight?: number;
 }
 
 // Empty until you deploy a production server and set extra.defaultApiUrl in app.json.
@@ -224,6 +232,12 @@ export const storage = {
   },
   saveRefusals: (r: Refusal[]) => writeFileJson(REFUSALS_FILE, r),
 
+  loadJournal: (): unknown[] => {
+    const r = readFileJson<unknown>(JOURNAL_FILE, []);
+    return Array.isArray(r) ? r : [];
+  },
+  saveJournal: (j: unknown[]) => writeFileJson(JOURNAL_FILE, j),
+
   /** Last trusted value of 1 NOID per currency (see lib/priceGuard.ts). */
   loadPriceGuard: () => readFileJson<Record<string, unknown>>(PRICE_GUARD_FILE, {}),
   savePriceGuard: (g: Record<string, unknown>) => writeFileJson(PRICE_GUARD_FILE, g),
@@ -307,7 +321,9 @@ export const storage = {
 
   async wipe() {
     await Promise.all([SECRET, META].map((k) => SecureStore.deleteItemAsync(k)));
-    const files = [PENDING_FILE, CONTACTS_FILE, GIFTS_FILE, SNAPSHOT_FILE, RECIPIENTS_FILE, REFUSALS_FILE, PRICE_GUARD_FILE, CHAIN_FILE, SENT_ITEMS_FILE, PUBLISH_FILE];
+    // The price guard file stays: it holds the last trusted prices, not wallet
+    // data, and without it the next wallet would trust the first price it sees.
+    const files = [PENDING_FILE, CONTACTS_FILE, GIFTS_FILE, SNAPSHOT_FILE, RECIPIENTS_FILE, REFUSALS_FILE, JOURNAL_FILE, CHAIN_FILE, SENT_ITEMS_FILE, PUBLISH_FILE];
     // Also the half-written copies, so an old wallet's list can never come back.
     for (const name of [...files, ...files.map((n) => `${n}.tmp`)]) {
       try {

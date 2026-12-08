@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 
 import { ApiError, type Api, type NativePrepareBody } from './api';
 import type { BuiltNativeAction, NativeAction, NativeActionReview } from './core';
-import { ActionFeeChanged, executeNativeAction, reviewNativeAction, walletFeeOf } from './nativeActions';
-import { checkRefusals, RefusedButSpent, resetRefusals, SubmitUnknown } from './send';
+import { ActionFeeChanged, actionKey, executeNativeAction, reviewNativeAction, walletFeeOf } from './nativeActions';
+import { checkRefusals, RefusedButSpent, RepeatUnconfirmed, resetRefusals, SubmitUnknown } from './send';
+import { journalConfirmed, PaidButUnlisted, resetJournal, reviewJournal } from './sentJournal';
 import type { PendingTx } from './storage';
 import { BURN_WALLET_FEE, COLLECTION_WALLET_FEE, MINT_WALLET_FEE_PER_NFT } from './walletFee';
 
@@ -161,6 +162,10 @@ test('execute: a changed fee, collection or serial is never accepted silently', 
   const serial = harness(mint, { reviews: [review(mint, { firstSerial: '5', lastSerial: '6' })] });
   await assert.rejects(executeNativeAction(serial.c), (e) => e instanceof ActionFeeChanged);
   assert.equal(serial.calls.build, 0);
+  // A burn that would pay out less than the review showed is reviewed again, never signed.
+  const payout = harness(burn, { reviews: [review(burn, { redemption: 4_999 })] });
+  await assert.rejects(executeNativeAction(payout.c), (e) => e instanceof ActionFeeChanged && e.review.redemption === 4_999);
+  assert.equal(payout.calls.build, 0);
 });
 
 test('execute: a different build is not sent; a lost reply keeps the saved one', async () => {
@@ -227,4 +232,41 @@ test('execute: refuses while another transaction is unresolved', async () => {
   const h = harness(burn);
   h.c.pending = [{ txid: 'x', kind: 'send', state: 'submitting', intentHex: '', to: null, amount: 0, fee: 0, inputSlots: [], outputSlots: [], createdAt: 0 }];
   await assert.rejects(executeNativeAction(h.c), /still being checked/);
+});
+
+test('dishonest server: a refused mint, a payment in between, then the same mint again is never silent', async () => {
+  resetJournal();
+  // tx1 (the mint) spends coin 7/42 and is "refused"; the server keeps it.
+  const h = harness(mint, { submits: ['rejected', 'ok'] });
+  await assert.rejects(executeNativeAction(h.c));
+  // The user pays someone. That payment reuses coin 7; the server calls it
+  // confirmed and hides the coin, while it really relays the mint.
+  const paid: PendingTx = { txid: 'pay', kind: 'send', state: 'submitted', intentHex: 'a3', to: 'o1y', amount: 5, fee: 1, inputSlots: [7], inputIds: ['42'], outputSlots: [], createdAt: Date.now(), confirmedAt: Date.now() };
+  journalConfirmed(ME, paid, true);
+  // The NFT does not show, so the user mints again, from another coin.
+  const again = { ...h.c, utxos: async () => [{ slotIndex: 9, value: 1_000_000, creationId: '90' }] };
+  h.c.core.buildNativeAction = async () => ({ review: review(mint), intentHex: 'cd', txid: 't1', noidInputs: [{ slotIndex: 9, creationId: '90' }], recordInputSlots: [8], recordInputs: [{ slotIndex: 8, creationId: '89' }], outputSlots: [500, 501, 502], proveMs: 1 });
+  await assert.rejects(executeNativeAction(again), (e) => e instanceof RepeatUnconfirmed && e.reasons.length === 1 && e.reasons[0]!.kind === 'refused' && e.reasons[0]!.item === 'Night Garden');
+  assert.equal(h.store.size, 0, 'nothing saved or sent without the tick');
+  assert.equal(h.calls.submit.length, 1);
+  // Another collection is another action: not held up.
+  assert.notEqual(actionKey(mint), actionKey({ ...mint, collectionId: 'd1'.repeat(32) }));
+  const ok = await executeNativeAction({ ...again, acknowledgedRepeat: true });
+  assert.equal(ok.pending.action, actionKey(mint));
+  resetJournal();
+  resetRefusals();
+});
+
+test('dishonest server: a "confirmed" action that is then hidden blocks the same action', async () => {
+  resetJournal();
+  const h = harness(burn);
+  const first = await executeNativeAction(h.c);
+  journalConfirmed(ME, { ...first.pending, confirmedAt: Date.now(), confirmedHeight: 5 }, true);
+  reviewJournal(ME, [], { items: [], nextBefore: null });
+  await assert.rejects(executeNativeAction(h.c), PaidButUnlisted);
+  // While the server keeps listing it, a second burn of the same token needs the tick.
+  reviewJournal(ME, [], { items: [{ txid: first.pending.txid, height: 5 }], nextBefore: null });
+  await assert.rejects(executeNativeAction(h.c), RepeatUnconfirmed);
+  resetJournal();
+  resetRefusals();
 });

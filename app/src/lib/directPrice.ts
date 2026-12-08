@@ -1,8 +1,12 @@
 // Fallback for the NOID price when the wallet server can't get it. Price sites
 // often refuse requests from data-centre servers but answer phones, so the
 // phone asks CoinPaprika for the NOID price itself and takes only the exchange
-// rates from the wallet server (/v1/fx). Display only, like every price: the
-// wallet never uses it to decide what is sent.
+// rates from the wallet server (/v1/fx).
+//
+// It is also the second opinion for the first price of a currency: the
+// server's price is believed only if it is close to this one (lib/priceGuard).
+// Prices show "≈" values and turn an amount typed in a currency into NOID;
+// the review screen always shows the NOID amount that is sent.
 //
 // CoinPaprika sees this phone's IP address asking for the NOID price, nothing
 // else: no address, balance or wallet data goes with it. It is only used while

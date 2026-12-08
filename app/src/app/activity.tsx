@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ActivityIndicator, FlatList, RefreshControl, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
-import { HistoryRow, makeFiatOf, makeNameOf, PendingRow } from '@/components/TxRow';
+import { HistoryRow, JournalRow, makeFiatOf, makeNameOf, PendingRow } from '@/components/TxRow';
 import { EmptyState, ScreenHeader } from '@/components/ui';
 import type { HistoryItem } from '@/lib/api';
 import { useWallet } from '@/state/wallet';
@@ -25,6 +25,8 @@ export default function Activity() {
   const items = [
     // A just-confirmed payment shows once: as soon as history has it, that row wins.
     ...w.pending.filter((p) => !seen.has(p.txid)).map((p) => ({ key: `p-${p.txid}`, pending: p })),
+    // What this phone signed and the server's list leaves out, or that failed.
+    ...w.journal.filter((j) => !all.some((h) => h.txid === j.txid) && !w.pending.some((p) => p.txid === j.txid)).map((j) => ({ key: `j-${j.txid}`, journal: j })),
     ...all.map((h) => ({ key: h.txid, history: h })),
   ];
 
@@ -67,6 +69,7 @@ export default function Activity() {
         renderItem={({ item }) => (
           <View>
             {'pending' in item && item.pending ? <PendingRow item={item.pending} nameOf={nameOf} fiatOf={fiatOf} hidden={hidden} /> : null}
+            {'journal' in item && item.journal ? <JournalRow item={item.journal} nameOf={nameOf} fiatOf={fiatOf} hidden={hidden} /> : null}
             {'history' in item && item.history ? <HistoryRow item={item.history} nameOf={nameOf} fiatOf={fiatOf} hidden={hidden} /> : null}
           </View>
         )}

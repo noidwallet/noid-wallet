@@ -6,7 +6,8 @@
 // charged silently.
 import { ApiError, type Api, type NativePrepareBody } from './api';
 import type { BuiltNativeAction, NativeAction, NativeActionRequest, NativeActionReview, Utxo } from './core';
-import { checkRefusals, clearRefusals, feeLooksWrong, hasUnresolvedSend, noteRefused, RefusedButSpent, SubmitUnknown, type Stage } from './send';
+import { checkRefusals, feeLooksWrong, hasUnresolvedSend, noteRefused, RefusedButSpent, repeatReasons, RepeatUnconfirmed, SubmitUnknown, type Stage } from './send';
+import { checkJournal } from './sentJournal';
 import type { PendingTx } from './storage';
 import { BURN_WALLET_FEE, COLLECTION_WALLET_FEE, MINT_WALLET_FEE_PER_NFT } from './walletFee';
 
@@ -90,6 +91,8 @@ export interface NativeActionOpts {
   reviewed: NativeActionReview;
   /** Shown in Activity: "Created collection Night Garden". */
   itemLabel: string;
+  /** The user ticked "I mean to do this again" on the review (send.repeatReasons). */
+  acknowledgedRepeat?: boolean;
   onStage?: (stage: Stage, attempt: number) => void;
   /**
    * Called once the network has the transaction, or may have it (a lost
@@ -100,6 +103,21 @@ export interface NativeActionOpts {
   /** Test hooks. */
   core?: ActionCore;
   utxos?: () => Promise<Utxo[]>;
+}
+
+/**
+ * What an action does, in a form that is the same for every attempt at it:
+ * minting these NFTs into a collection, burning a token, creating a
+ * collection. Doing the same thing twice is what must not happen
+ * unnoticed (lib/send.ts repeatReasons): these pay nobody, so there is no
+ * address to go by.
+ */
+export function actionKey(a: NativeAction): string {
+  // Any second collection counts: a retry with a typo fixed is still the same intent.
+  if (a.kind === 'createCollection') return 'collection:new';
+  // The same NFTs into the same collection (a series of different NFTs is not a repeat).
+  if (a.kind === 'mintNfts') return `mint:${a.collectionId}:${a.metadataHashes.join(',')}`;
+  return `burn:${a.assetId}`;
 }
 
 const PENDING_KIND: Record<NativeAction['kind'], PendingTx['kind']> = { createCollection: 'collection', mintNfts: 'mint', burnToken: 'burn' };
@@ -119,6 +137,8 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
     if (review.collectionId !== c.reviewed.collectionId || review.firstSerial !== c.reviewed.firstSerial) {
       throw new ActionFeeChanged(review);
     }
+    // A burn must not pay out less than the review showed.
+    if (review.redemption < c.reviewed.redemption) throw new ActionFeeChanged(review);
 
     c.onStage?.('forging', attempt);
     const built = await core.buildNativeAction(c.secretHex, c.keyIndex, request, pendingOutputs(c.pending));
@@ -131,20 +151,26 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
     const recordSlots = built.recordInputs.map((i) => i.slotIndex);
     const recordIds = built.recordInputs.map((i) => i.creationId);
     const scope = c.action.kind === 'burnToken' ? `burn:${c.action.assetId}` : undefined;
+    const key = actionKey(c.action);
     const locked = pendingInputs(c.pending);
     if (noidSlots.some((s) => locked.has(s))) {
       throw new Error('This would reuse NOID from a payment that hasn’t confirmed yet. Try again in a minute.');
     }
     const utxos = c.utxos ? await c.utxos() : (await c.api.utxos(c.address)).utxos;
     try {
-      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, { slots: recordSlots, ids: recordIds, scope }, noidIds);
+      checkRefusals(c.address, utxos, noidSlots, Date.now(), b.parentHeight, { slots: recordSlots, ids: recordIds, scope }, noidIds, null, c.pending);
+      checkJournal(c.address, null, Date.now(), b.parentHeight, key);
+      // The same collection, mint or burn this phone already signed and that
+      // could still go through: never a second one without the user's tick.
+      const repeats = repeatReasons(c.address, null, c.pending, utxos, Date.now(), b.parentHeight, key);
+      if (!c.acknowledgedRepeat && repeats.length) throw new RepeatUnconfirmed(repeats);
     } catch (e) {
-      if (!(e instanceof RefusedButSpent)) throw e;
+      if (!(e instanceof RefusedButSpent) || !e.plain) throw e;
       throw new RefusedButSpent(
         e.missing,
         e.missing
-          ? 'Your last transaction was reported as refused, but what it used has changed since. It may have gone through. Check Activity before trying again.'
-          : 'Your last transaction was refused a short while ago. To be safe, the next one must reuse the same NOID, and the one your server prepared doesn’t. Try again in a few minutes, or in a few hours at most.',
+          ? 'Your last transaction was reported as refused, but what it used has changed since. It may have gone through. Wait a few minutes and look again before trying once more.'
+          : 'Your last transaction was refused a short while ago. To be safe, the next one must reuse the same NOID, and the one your server prepared doesn’t. Try again in a few minutes; if it keeps happening, in about 12 hours.',
       );
     }
 
@@ -162,6 +188,7 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
       recordSlots,
       recordIds,
       ...(scope ? { refusalScope: scope } : {}),
+      action: key,
       inputIds: noidIds,
       outputSlots: built.outputSlots,
       createdAt: Date.now(),
@@ -178,14 +205,14 @@ export async function executeNativeAction(c: NativeActionOpts): Promise<{ built:
         c.onSent?.(built);
         throw new SubmitUnknown(built.txid);
       }
+      // Remembered first: a failed file write below must not lose the refusal.
+      noteRefused(c.address, noidSlots, b.parentHeight, { ids: noidIds, records: recordSlots, recordIds, scope, to: null, action: key, txid: built.txid, item: c.itemLabel });
       await c.discard(built.txid);
-      noteRefused(c.address, noidSlots, b.parentHeight, { ids: noidIds, records: recordSlots, recordIds, scope });
       lastError = e;
       if (!e.retryable) throw e;
       await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
       continue;
     }
-    clearRefusals(c.address, { slots: noidSlots, ids: noidIds }, { slots: recordSlots, ids: recordIds });
     const sent: PendingTx = { ...record, state: 'submitted' };
     await c.record(sent);
     c.onSent?.(built);

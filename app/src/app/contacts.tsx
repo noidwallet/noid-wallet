@@ -87,6 +87,9 @@ export default function Contacts() {
       setError(`This looks like ${safety.name ?? 'another saved address'} but is different. Check every character before saving.`);
       return;
     }
+    // A contact's name is trusted on the review screen, so changing the list
+    // takes the phone lock, like sending does.
+    if (!(await w.confirmUser('Save this contact'))) return;
     w.saveContact(trimmed.slice(0, 40), check.address);
     closeForm();
   }
@@ -193,7 +196,8 @@ export default function Contacts() {
                     <Button
                       title="Confirm"
                       kind="danger"
-                      onPress={() => {
+                      onPress={async () => {
+                        if (!(await w.confirmUser('Remove this contact'))) return;
                         w.removeContact(c.id);
                         setOpen(null);
                         setConfirmRemove(false);

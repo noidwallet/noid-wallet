@@ -4,6 +4,7 @@ import type { HistoryItem } from '@/lib/api';
 import { go } from '@/lib/nav';
 import { fiat } from '@/lib/safety';
 import type { Currency, PendingTx } from '@/lib/storage';
+import { notListed, type SentEntry } from '@/lib/sentJournal';
 import { colors } from '@/theme';
 import type { IconName } from '@/components/Icon';
 import { sentLabel } from '@/lib/sentItems';
@@ -120,22 +121,71 @@ const CONFIRMED_LABEL: Record<PendingTx['kind'], string> = {
   burn: 'Burned',
 };
 
+/** Where a payment this phone signed went, in a few words. */
+function whereOf(item: Pick<PendingTx, 'kind' | 'item' | 'to'>, nameOf: NameOf): string {
+  return item.kind === 'claim'
+    ? 'Into your wallet'
+    : item.kind === 'gift'
+      ? 'Gift card'
+      : (item.kind === 'token' || item.kind === 'nft') && item.item
+        ? `${item.item} to ${item.to ? nameOf(item.to) : 'someone'}`
+        : (item.kind === 'collection' || item.kind === 'mint' || item.kind === 'burn') && item.item
+          ? item.item
+          : item.to
+            ? nameOf(item.to)
+            : 'To yourself';
+}
+
+const FAILED_LABEL: Record<PendingTx['kind'], string> = {
+  send: 'Payment failed',
+  consolidate: 'Combining failed',
+  gift: 'Gift card failed',
+  claim: 'Claim failed',
+  token: 'Token send failed',
+  nft: 'NFT send failed',
+  collection: 'Collection failed',
+  mint: 'Minting failed',
+  burn: 'Burn failed',
+};
+
+/**
+ * A payment from the phone's own journal (lib/sentJournal): one the server's
+ * Activity leaves out, one that failed after being shown as sent, or one
+ * whose confirmation did not hold.
+ */
+export function JournalRow({ item, nameOf, fiatOf, hidden }: RowOpts & { item: SentEntry }) {
+  const micro = item.kind === 'consolidate' ? item.fee : item.amount + item.fee + (item.walletFee ?? 0);
+  const where = whereOf(item, nameOf);
+  const failed = item.fate === 'failed';
+  // Just further down the server's list than the newest page shows: an ordinary row.
+  const plain = !failed && !item.reopened && !notListed(item);
+  const title = failed ? FAILED_LABEL[item.kind] : item.reopened ? `Not confirmed · ${where}` : `${CONFIRMED_LABEL[item.kind]} · ${where}`;
+  const subtitle = failed
+    ? `${where} · Your wallet server reports it was not sent.`
+    : item.reopened
+      ? 'Reported as confirmed, then its money showed in your balance again.'
+      : plain
+        ? when(Math.floor(item.createdAt / 1000))
+        : 'Sent by this phone. Your wallet server does not list it.';
+  return (
+    <ListRow
+      leading={<Avatar icon={failed ? 'close' : plain ? 'check' : 'warning'} tone={failed ? 'neutral' : plain ? 'success' : 'warn'} />}
+      title={title}
+      subtitle={subtitle}
+      value={hidden ? HIDDEN : failed ? formatNoid(micro) : `−${formatNoid(micro)}`}
+      valueSub={hidden ? null : fiatOf?.(micro)}
+      valueColor={failed ? colors.muted : colors.text}
+      onPress={() => go({ pathname: '/tx/[txid]', params: { txid: item.txid } })}
+      accessibilityLabel={`${title}. ${subtitle}`}
+    />
+  );
+}
+
 export function PendingRow({ item, nameOf, fiatOf, hidden }: RowOpts & { item: PendingTx }) {
   const incoming = item.kind === 'claim';
   const micro = incoming ? item.amount : item.kind === 'consolidate' ? item.fee : item.amount + item.fee + (item.walletFee ?? 0);
   const value = `${incoming ? '+' : '−'}${formatNoid(micro)}`;
-  const where =
-    item.kind === 'claim'
-      ? 'Into your wallet'
-      : item.kind === 'gift'
-        ? 'Gift card'
-        : (item.kind === 'token' || item.kind === 'nft') && item.item
-          ? `${item.item} to ${item.to ? nameOf(item.to) : 'someone'}`
-          : (item.kind === 'collection' || item.kind === 'mint' || item.kind === 'burn') && item.item
-            ? item.item
-          : item.to
-            ? nameOf(item.to)
-            : 'To yourself';
+  const where = whereOf(item, nameOf);
   const state = item.confirmedAt ? 'Confirmed' : item.state === 'submitting' ? 'Checking with the network' : 'Waiting for a block';
   return (
     <ListRow

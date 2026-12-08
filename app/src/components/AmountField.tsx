@@ -138,7 +138,7 @@ export function AmountField({
     const frozen = !priceOk;
     const shownNoid = frozen
       ? price?.typingOk === false
-        ? 'The price moved sharply, so it can’t be trusted for typing amounts yet. Switch to NOID to type the amount.'
+        ? 'This price can’t be trusted for typing amounts yet: it moved sharply, or your phone could not check it against a second source. Switch to NOID to type the amount.'
         : 'Can’t get a current price right now. Switch to NOID to type the amount.'
       : micro !== null && micro > 0
         ? `= ${formatNoid(micro)} NOID at today’s price`
