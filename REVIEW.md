@@ -1,4 +1,4 @@
-# Security review brief: NOID wallet (main branch, 1.3.1 released Nov 8, 2026)
+# Security review brief: NOID wallet (main branch, 1.3.2 released Dec 9, 2026)
 
 NOID is an Android wallet for Parano1d. Keys stay on the phone; the phone
 builds and proves every transaction itself (the official GKR authorization
