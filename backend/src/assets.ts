@@ -1,6 +1,7 @@
 import { blake3 } from "@noble/hashes/blake3";
 import type { FastifyInstance } from "fastify";
 
+import { clientKey, makeGate } from "./gate.js";
 import { readBounded } from "./http.js";
 import { rpc as nodeRpc, RpcError, type RpcMethod } from "./rpc.js";
 
@@ -22,6 +23,8 @@ const MAX_METADATA_BYTES = 8192;
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 /** Pictures kept in memory, shared by all phones (immutable, so never stale). */
 const IMAGE_CACHE_BYTES = 64 * 1024 * 1024;
+/** Picture and metadata lookups that reach the media service at once, for all phones (up to 4 MB each). */
+const MEDIA_GATE = { running: 8, waiting: 32, perClient: 4 };
 const MARKET_CACHE_MS = 15_000;
 /** Holdings of one address are reused this long (many phones may refresh at once). */
 const HOLDINGS_CACHE_MS = 10_000;
@@ -237,6 +240,15 @@ export function registerAssetRoutes(app: FastifyInstance, deps: AssetDeps = {}) 
     return p;
   };
 
+  // A total cap on lookups in flight, so many addresses together can't make
+  // the server hold hundreds of large downloads at once. Cached files skip it.
+  const mediaGate = makeGate(MEDIA_GATE);
+  const gated = async (client: string, key: string, run: () => Promise<Uint8Array>): Promise<Uint8Array> => {
+    const r = await mediaGate.run(client, () => once(key, run));
+    if (!r) throw fail(503, "busy", "The wallet server is busy. Try again in a moment.");
+    return r.value;
+  };
+
   const media = async (path: string, max: number): Promise<Uint8Array> => {
     if (!origin) throw fail(404, "media_disabled", "This wallet server does not serve token pictures.");
     let res: Response;
@@ -261,7 +273,7 @@ export function registerAssetRoutes(app: FastifyInstance, deps: AssetDeps = {}) 
       if (!DIGEST_RE.test(hash)) throw fail(400, "bad_request", "Invalid metadata ID.");
       let text = metadata.get(hash);
       if (text === undefined) {
-        const bytes = await once(`m:${hash}`, () => media(`metadata/${hash}.json`, MAX_METADATA_BYTES));
+        const bytes = await gated(clientKey(req.ip), `m:${hash}`, () => media(`metadata/${hash}.json`, MAX_METADATA_BYTES));
         text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
         // The official service stores the canonical bytes, so their hash is the ID.
         if (contentHash(METADATA_DOMAIN, bytes) === hash) {
@@ -281,7 +293,7 @@ export function registerAssetRoutes(app: FastifyInstance, deps: AssetDeps = {}) 
       if (!DIGEST_RE.test(hash)) throw fail(400, "bad_request", "Invalid picture ID.");
       let png = images.get(hash);
       if (!png) {
-        png = await once(`i:${hash}`, () => media(`images/${hash}.png`, MAX_IMAGE_BYTES));
+        png = await gated(clientKey(req.ip), `i:${hash}`, () => media(`images/${hash}.png`, MAX_IMAGE_BYTES));
         if (contentHash(IMAGE_DOMAIN, png) !== hash) {
           throw fail(502, "media_unavailable", "Token pictures are not available right now.");
         }

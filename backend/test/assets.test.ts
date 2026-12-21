@@ -190,3 +190,27 @@ test("media origin must be a plain https origin", () => {
   assert.equal(validMediaOrigin("https://host/path/"), undefined);
   assert.equal(validMediaOrigin(undefined), undefined);
 });
+
+test("picture lookups have a cap per client and in total (L17)", async () => {
+  let release!: () => void;
+  const hold = new Promise<void>((r) => (release = r));
+  let started = 0;
+  const slow = (async () => {
+    started++;
+    await hold;
+    return new Response("not found", { status: 404 });
+  }) as unknown as typeof fetch;
+  const app = await server(() => null, slow, "https://media.example/");
+  const h = (i: number) => i.toString(16).padStart(64, "0");
+  // One client: four lookups in flight, the fifth is refused at once.
+  const mine = [1, 2, 3, 4].map((i) => app.inject({ url: `/v1/media/image/${h(i)}` }));
+  await new Promise((r) => setTimeout(r, 30));
+  const fifth = await app.inject({ url: `/v1/media/image/${h(5)}` });
+  assert.equal(fifth.statusCode, 503);
+  assert.equal(started, 4);
+  release();
+  for (const r of await Promise.all(mine)) assert.equal(r.statusCode, 404);
+  // Places are given back.
+  assert.equal((await app.inject({ url: `/v1/media/image/${h(6)}` })).statusCode, 404);
+  await app.close();
+});

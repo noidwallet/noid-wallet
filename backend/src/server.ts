@@ -28,6 +28,8 @@ const TXID_RE = /^[0-9a-f]{64}$/;
 const NATIVE_INTENT_HEX_MAGIC = Buffer.from("NOIDNT21").toString("hex");
 /** submitTxIntent decodes at most 303,495 bytes; hex doubles that. */
 const MAX_INTENT_HEX = 303_495 * 2;
+/** Default request body cap (bytes): enough for 200 addresses in /v1/addresses/used. */
+const SMALL_BODY = 32 * 1024;
 
 function badRequest(message: string) {
   return Object.assign(new Error(message), { statusCode: 400, code: "bad_request" });
@@ -112,7 +114,10 @@ export async function buildServer(
     logger: { level: "warn" },
     logController: new LogController({ disableRequestLogging: true }),
     trustProxy: opts.trustProxy ? "127.0.0.1" : false,
-    bodyLimit: MAX_INTENT_HEX + 4096,
+    // Small by default: every route whose real body is tiny gets this, so a
+    // stalled large body can't make the server hold memory for it. The routes
+    // that need more (/v1/submit, /v1/publish) raise it for themselves.
+    bodyLimit: SMALL_BODY,
     // The whole request (an upload of up to about 9 MB included) must arrive
     // within 2 minutes, so a slow trickle can't hold a place for ever.
     requestTimeout: 120_000,
@@ -221,7 +226,7 @@ export async function buildServer(
 
   app.post<{ Body: { address?: string; token?: string } }>(
     "/v1/push/subscribe",
-    { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } },
+    { config: { rateLimit: { max: 20, timeWindow: "1 minute" } }, bodyLimit: 2048 },
     async (req, reply) => {
       const { notifier, a, token } = pushBody(req.body);
       const r = await notifier.subscribe(a, token, clientKey(req.ip));
@@ -235,7 +240,7 @@ export async function buildServer(
 
   app.post<{ Body: { address?: string; token?: string } }>(
     "/v1/push/unsubscribe",
-    { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } },
+    { config: { rateLimit: { max: 20, timeWindow: "1 minute" } }, bodyLimit: 2048 },
     async (req) => {
       const { notifier, a, token } = pushBody(req.body);
       notifier.unsubscribe(a, token);
@@ -276,7 +281,7 @@ export async function buildServer(
   /** Everything the phone needs to build and prove one transaction. */
   app.post<{ Body: { outputs?: number } }>(
     "/v1/prepare",
-    { config: { rateLimit: { max: 120, timeWindow: "1 minute" } } },
+    { config: { rateLimit: { max: 120, timeWindow: "1 minute" } }, bodyLimit: 1024 },
     async (req, reply) => {
       // A node that is behind would hand out spent coins and an old anchor.
       const [, node] = await nodeStatus();
@@ -313,7 +318,7 @@ export async function buildServer(
   const submitGate = makeGate({ running: 16, waiting: 0, perClient: 6 });
   app.post<{ Body: { intentHex?: string; txid?: string } }>(
     "/v1/submit",
-    { config: { rateLimit: { max: 60, timeWindow: "1 minute" } } },
+    { config: { rateLimit: { max: 60, timeWindow: "1 minute" } }, bodyLimit: MAX_INTENT_HEX + 4096 },
     async (req, reply) => {
       const done = await submitGate.run(clientKey(req.ip), async () => {
         const hex = String(req.body?.intentHex ?? "").trim().toLowerCase();

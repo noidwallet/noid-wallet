@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply } from "fastify";
 import { blake3 } from "@noble/hashes/blake3";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -64,9 +64,60 @@ const PUBLISH_DEADLINE_MS = 6 * 60 * 60 * 1000;
 const LATE_ITEMS_MS = 45 * 60 * 1000;
 const MAX_PUBLISH_ATTEMPTS = 8;
 const KEEP_DONE_MS = 7 * 24 * 60 * 60 * 1000;
-/** Uploads (up to about 9 MB each) being received at once, and per client. */
+/** Time for uploads in one pass, after every receipt is built. */
+const UPLOAD_PASS_MS = 2 * 60 * 1000;
+/** Uploads (up to about 9 MB each) being handled at once (body already in), and per client. */
 const MAX_UPLOADS = 6;
 const MAX_UPLOADS_PER_CLIENT = 2;
+/** Upload bodies still arriving, for all clients and for one client. */
+const RECEIVING = 16;
+const RECEIVING_PER_CLIENT = 3;
+/** An upload connection that sends nothing for this long is closed. */
+const UPLOAD_IDLE_MS = 20_000;
+
+/** Close a socket that sends nothing for `ms` (0 turns it off and removes the
+ * closer again, so a kept-alive socket never collects listeners). Test sockets
+ * may lack the method. */
+const closers = new WeakMap<object, () => void>();
+function idle(sock: { setTimeout?: unknown; destroy?: () => void } | undefined, ms: number) {
+  if (!sock || typeof sock.setTimeout !== "function") return;
+  const set = sock.setTimeout as (ms: number, cb?: () => void) => void;
+  const prev = closers.get(sock);
+  if (prev) {
+    set.call(sock, 0, prev);
+    closers.delete(sock);
+  }
+  if (ms > 0) {
+    const close = () => sock.destroy?.();
+    closers.set(sock, close);
+    set.call(sock, ms, close);
+  }
+}
+
+/** Places held per request: taken once, released once, whatever path ends it. */
+function makeCounter(total: number, perClient: number) {
+  let used = 0;
+  const per = new Map<string, number>();
+  const holding = new WeakSet<object>();
+  return {
+    take(req: object, key: string): boolean {
+      if (holding.has(req)) return true;
+      if (used >= total || (per.get(key) ?? 0) >= perClient) return false;
+      used++;
+      per.set(key, (per.get(key) ?? 0) + 1);
+      holding.add(req);
+      return true;
+    },
+    release(req: object, key: string) {
+      if (!holding.has(req)) return;
+      holding.delete(req);
+      used--;
+      const n = (per.get(key) ?? 1) - 1;
+      if (n <= 0) per.delete(key);
+      else per.set(key, n);
+    },
+  };
+}
 
 export interface PublishDeps {
   rpc?: <T>(method: RpcMethod, params?: unknown[], timeoutMs?: number) => Promise<T>;
@@ -420,12 +471,28 @@ export class Publisher {
       published_from: number | null;
     }[];
     if (jobs.length === 0) return;
+    // Receipts first, for every job: a job must be built within 40 blocks of
+    // its own, so slow uploads below must never hold it back (L15).
     const chain = await this.call<ChainInfo>("getChainInfo");
     for (const job of jobs) {
+      if (job.state !== "waiting") continue;
       try {
-        if (job.state === "waiting") await this.tryReceipt(job, chain.height, t);
-        else if (job.published_from !== null && t - job.published_from > PUBLISH_DEADLINE_MS) this.dropPictures(job.txid, "done", "publishing took too long");
-        else await this.tryPublish(job.txid, job.receipt_hex!, t);
+        await this.tryReceipt(job, chain.height, t);
+      } catch (e) {
+        this.log(`publish ${job.txid.slice(0, 12)}: ${(e as Error).message.slice(0, 200)}`);
+      }
+    }
+    // Then uploads, within their own time budget; what is left waits for the
+    // next pass without counting as a failed attempt.
+    const stopAt = Date.now() + UPLOAD_PASS_MS;
+    const publishing = this.db
+      .prepare("SELECT txid, receipt_hex, published_from FROM publish_jobs WHERE state = 'publishing' ORDER BY created_at LIMIT ?")
+      .all(MAX_ACTIVE_JOBS) as { txid: string; receipt_hex: string | null; published_from: number | null }[];
+    for (const job of publishing) {
+      if (Date.now() > stopAt) break;
+      try {
+        if (job.published_from !== null && t - job.published_from > PUBLISH_DEADLINE_MS) this.dropPictures(job.txid, "done", "publishing took too long");
+        else if (job.receipt_hex) await this.tryPublish(job.txid, job.receipt_hex, t, stopAt);
       } catch (e) {
         this.log(`publish ${job.txid.slice(0, 12)}: ${(e as Error).message.slice(0, 200)}`);
       }
@@ -477,10 +544,9 @@ export class Publisher {
       }
     }
     this.setJob(job.txid, { state: "publishing", receipt_hex: built.receipt_hex, published_from: t, error: null });
-    await this.tryPublish(job.txid, built.receipt_hex, t);
   }
 
-  private async tryPublish(txid: string, receiptHex: string, t: number) {
+  private async tryPublish(txid: string, receiptHex: string, t: number, stopAt = Infinity) {
     // The node must see the receipt as canonical and confirmed (the media
     // service checks the same with its own node).
     const verified = await this.call<{ merkle_valid?: boolean; canonical?: boolean; confirmed?: boolean }>("verifyReceipt", [receiptHex]);
@@ -493,6 +559,8 @@ export class Publisher {
       .prepare("SELECT metadata_hash, manifest, image, attempts FROM publish_items WHERE txid = ? AND state = 'queued' AND next_try <= ?")
       .all(txid, t) as { metadata_hash: string; manifest: Buffer; image: Buffer | null; attempts: number }[];
     for (const it of items) {
+      // Out of time for this pass: the rest stays queued, untouched.
+      if (Date.now() > stopAt) return;
       const upload: Upload = {
         schema: 1,
         metadata_hash: it.metadata_hash,
@@ -552,18 +620,18 @@ export class Publisher {
 }
 
 export function registerPublishRoutes(app: FastifyInstance, publisher: Publisher) {
-  // Large uploads being received, for all clients and per client. Counted
-  // before the body is read, so a few clients can't make the server hold many.
-  let uploads = 0;
-  const perClient = new Map<string, number>();
-  const counted = new WeakSet<object>();
-  const release = (req: object, key: string) => {
-    if (!counted.has(req)) return;
-    counted.delete(req);
-    uploads--;
-    const n = (perClient.get(key) ?? 1) - 1;
-    if (n <= 0) perClient.delete(key);
-    else perClient.set(key, n);
+  // Two limits, so a few clients that stall their uploads can't block
+  // publishing for everyone:
+  // - receiving: bodies still arriving. Wide (RECEIVING / RECEIVING_PER_CLIENT),
+  //   so a stalled upload only holds a receiving place, and an idle socket is
+  //   dropped after UPLOAD_IDLE_MS without data.
+  // - handling: uploads whose body has fully arrived (MAX_UPLOADS /
+  //   MAX_UPLOADS_PER_CLIENT). Taken only after the body is read.
+  const receiving = makeCounter(RECEIVING, RECEIVING_PER_CLIENT);
+  const handling = makeCounter(MAX_UPLOADS, MAX_UPLOADS_PER_CLIENT);
+  const busy = (reply: FastifyReply) => {
+    reply.code(503).send({ error: { code: "busy", message: "The wallet server is busy. Try again in a moment." } });
+    return reply;
   };
 
   app.post<{ Body: Body }>(
@@ -573,26 +641,43 @@ export function registerPublishRoutes(app: FastifyInstance, publisher: Publisher
       config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
       bodyLimit: 2 * MAX_IMAGE_BYTES + 2 * MAX_MANIFEST_BYTES + MAX_INTENT_HEX + 4096,
       // Before the body is read: refuse at once when publishing is off or too
-      // many uploads are already coming in.
+      // many bodies are already coming in.
       onRequest: async (req, reply) => {
         if (!publisher.enabled) {
           reply.code(503).send({ error: { code: "publish_unavailable", message: "Publishing details is not available right now." } });
           return reply;
         }
         const key = clientKey(req.ip);
-        if (uploads >= MAX_UPLOADS || (perClient.get(key) ?? 0) >= MAX_UPLOADS_PER_CLIENT) {
-          reply.code(503).send({ error: { code: "busy", message: "The wallet server is busy. Try again in a moment." } });
-          return reply;
-        }
-        uploads++;
-        perClient.set(key, (perClient.get(key) ?? 0) + 1);
-        counted.add(req);
+        if (!receiving.take(req, key)) return busy(reply);
+        // A connection that sends nothing for a while is closed (a slow
+        // trickle is still bounded by the server's 2 minute request timeout).
+        idle(req.raw.socket, UPLOAD_IDLE_MS);
         // The response's "close" always fires, also when the client hangs up
-        // after sending everything (then neither hook below runs).
-        reply.raw.once("close", () => release(req, key));
+        // after sending everything (then the hooks below may not run).
+        reply.raw.once("close", () => {
+          idle(req.raw.socket, 0);
+          receiving.release(req, key);
+          handling.release(req, key);
+        });
       },
-      onResponse: async (req) => release(req, clientKey(req.ip)),
-      onRequestAbort: async (req) => release(req, clientKey(req.ip)),
+      // The body has arrived: it no longer counts as receiving, and it takes a
+      // handling place now.
+      preHandler: async (req, reply) => {
+        const key = clientKey(req.ip);
+        receiving.release(req, key);
+        idle(req.raw.socket, 0);
+        if (!handling.take(req, key)) return busy(reply);
+      },
+      onResponse: async (req) => {
+        const key = clientKey(req.ip);
+        receiving.release(req, key);
+        handling.release(req, key);
+      },
+      onRequestAbort: async (req) => {
+        const key = clientKey(req.ip);
+        receiving.release(req, key);
+        handling.release(req, key);
+      },
     },
     async (req, reply) => {
       const item = checkItem(req.body ?? {});

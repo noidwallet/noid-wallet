@@ -411,3 +411,91 @@ test("publish route: a client that hangs up after sending gives its upload place
   assert.equal((await app.inject({ method: "POST", url: "/v1/publish", payload: one })).statusCode, 200);
   await app.close();
 });
+
+test("publish route: stalled uploads from several addresses don't block a finished upload (M5)", async () => {
+  const { connect } = await import("node:net");
+  const db = openDb(join(mkdtempSync(join(tmpdir(), "noid-")), "t.sqlite"));
+  const one = item("collection", "Stalled", null);
+  const publisher = new Publisher(db, {
+    rpc: (async (method: string) => (method === "getMempoolEntry" ? { txid: TXID } : null)) as never,
+    mediaOrigin: "https://media.example/",
+    buildReceipt: async () => ({ receipt_hex: "beef", height: 1, bound: [] }),
+    checkIntent: async () => ({ bound: [{ kind: "collection", metadata_hash: one.metadataHash }] }),
+    postPublish: async () => "ok",
+  });
+  const app = await buildServer(db, new Indexer(db, { pollMs: 1000, log: () => {} }), { trustProxy: false, publisher });
+  await app.listen({ port: 0, host: "127.0.0.1" });
+  const port = (app.server.address() as { port: number }).port;
+  // Three addresses each start two uploads, send one byte of the body and stall.
+  const sockets: import("node:net").Socket[] = [];
+  for (const from of ["127.0.0.2", "127.0.0.3", "127.0.0.4"]) {
+    for (let i = 0; i < 2; i++) {
+      await new Promise<void>((ready) => {
+        const s = connect({ port, host: "127.0.0.1", localAddress: from }, () => {
+          s.write(`POST /v1/publish HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{`);
+          setTimeout(ready, 30);
+        });
+        s.on("error", () => {});
+        sockets.push(s);
+      });
+    }
+  }
+  // Someone else's finished upload still goes through.
+  const r = await app.inject({ method: "POST", url: "/v1/publish", payload: one, remoteAddress: "10.0.0.9" });
+  assert.equal(r.statusCode, 200);
+  for (const s of sockets) s.destroy();
+  await app.close();
+});
+
+test("small routes refuse large bodies; the submit route still takes a full intent (M6)", async () => {
+  const db = openDb(join(mkdtempSync(join(tmpdir(), "noid-")), "t.sqlite"));
+  const app = await buildServer(db, new Indexer(db, { pollMs: 1000, log: () => {} }), { trustProxy: false });
+  const big = (n: number) => ({ pad: "x".repeat(n) });
+  assert.equal((await app.inject({ method: "POST", url: "/v1/prepare", payload: big(2000) })).statusCode, 413);
+  assert.equal((await app.inject({ method: "POST", url: "/v1/push/subscribe", payload: big(3000) })).statusCode, 413);
+  assert.equal((await app.inject({ method: "POST", url: "/v1/push/unsubscribe", payload: big(3000) })).statusCode, 413);
+  assert.equal((await app.inject({ method: "POST", url: "/v1/addresses/used", payload: big(40_000) })).statusCode, 413);
+  // 200 addresses still fit.
+  const addrs = Array.from({ length: 200 }, (_, i) => "o1" + "q".repeat(56) + String(i).padStart(3, "0").replace(/[01b]/g, "2"));
+  assert.notEqual((await app.inject({ method: "POST", url: "/v1/addresses/used", payload: { addresses: addrs } })).statusCode, 413);
+  // A full-size intent is not refused for its size.
+  const submit = await app.inject({ method: "POST", url: "/v1/submit", payload: { intentHex: "ab".repeat(300_000), txid: "00".repeat(32) } });
+  assert.notEqual(submit.statusCode, 413);
+  await app.close();
+});
+
+test("publisher: a slow upload never holds back another job's receipt (L15)", async () => {
+  const db = openDb(join(mkdtempSync(join(tmpdir(), "noid-")), "t.sqlite"));
+  const TXID2 = "cd".repeat(32);
+  const a = checkItem(item("collection", "First", null));
+  const b = checkItem(item("collection", "Second", null, { txid: TXID2 }));
+  const built: string[] = [];
+  let release!: () => void;
+  const hang = new Promise<PostResult>((r) => (release = () => r("ok")));
+  const publisher = new Publisher(db, {
+    rpc: (async (method: string, params: unknown[] = []) => {
+      if (method === "getChainInfo") return { height: 110 };
+      if (method === "getTx") return { height: 100 };
+      if (method === "getMempoolEntry") return { txid: params[0] };
+      if (method === "getBlock") return "b1";
+      if (method === "getHeaderByHeight") return `h${params[0]}`;
+      if (method === "verifyReceipt") return { merkle_valid: true, canonical: true, confirmed: true };
+      throw new Error(method);
+    }) as never,
+    mediaOrigin: "https://media.example/",
+    buildReceipt: async (input) => {
+      built.push(input.txid);
+      return { receipt_hex: "beef", height: 100, bound: [{ kind: "collection", metadata_hash: input.txid === TXID ? a.metadataHash : b.metadataHash }] };
+    },
+    checkIntent: async (input) => ({ bound: [{ kind: "collection", metadata_hash: input.txid === TXID ? a.metadataHash : b.metadataHash }] }),
+    postPublish: async () => hang,
+  });
+  assert.equal(await publisher.enqueue(a), "queued");
+  assert.equal(await publisher.enqueue(b), "queued");
+  const pass = publisher.step();
+  await new Promise((r) => setTimeout(r, 50));
+  // The first job's upload hangs, yet the second job's receipt is already built.
+  assert.deepEqual(built.sort(), [TXID, TXID2].sort());
+  release();
+  await pass;
+});
