@@ -31,3 +31,11 @@ firebase-service-account*.json
 *firebase-adminsdk*.json
 # Local scratch
 _to_delete/
+# Old builds, archives and deploy leftovers kept beside the code. Never part of the repo.
+*.tgz
+*.apk
+*.bundle
+/releases/
+/*.tsv
+/noid-receipt
+/noid-server-*.sh
