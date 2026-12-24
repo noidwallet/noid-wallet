@@ -17,7 +17,6 @@ import { onRelock } from '@/lib/lockEvents';
 import { goBack, goHome } from '@/lib/nav';
 import { executeSweep, FeeChanged, planSweep, SubmitUnknown } from '@/lib/send';
 import { removeSharedFiles, shareViewAsImage } from '@/lib/shareImage';
-import { storage } from '@/lib/storage';
 import { useWallet } from '@/state/wallet';
 
 import { colors, fonts, radius, space, type } from '@/theme';
@@ -28,6 +27,7 @@ export default function GiftDetail() {
   const params = useLocalSearchParams<{ index: string; fresh?: string }>();
   const index = Number(params.index);
   const w = useWallet();
+  const { readSecret } = w;
   const copied = useCopied();
   const gift = w.gifts.find((g) => g.index === index);
   const [link, setLink] = useState<string | null>(null);
@@ -57,7 +57,7 @@ export default function GiftDetail() {
   // The gift's secret is derived again from your wallet secret, never stored.
   const deriveLink = useCallback(async (): Promise<string> => {
     if (!gift) throw new Error('This gift card is not on this phone.');
-    const secret = await storage.readSecret();
+    const secret = await readSecret();
     const g = await core.giftKey(secret, gift.index);
     if (g.address !== gift.address) throw new Error('This gift does not belong to this wallet.');
     return giftLink(LINK_BASE, {
@@ -67,7 +67,7 @@ export default function GiftDetail() {
       theme: gift.theme as GiftTheme,
       from: gift.from,
     });
-  }, [gift]);
+  }, [gift, readSecret]);
 
   async function reveal() {
     setError(null);
@@ -145,7 +145,7 @@ export default function GiftDetail() {
     setError(null);
     setTakingBack(true);
     try {
-      const secret = await storage.readSecret();
+      const secret = await w.readSecret();
       const key = await core.giftKey(secret, g.index);
       const { plan } = await planSweep(w.api, g.address, w.pending);
       if (sweepFeeTooHigh(plan.fee, plan.inputCount)) {

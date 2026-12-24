@@ -8,6 +8,7 @@ import { core } from '@/lib/core';
 import { go } from '@/lib/nav';
 import { disablePush, enablePush } from '@/lib/push';
 import { currencyInfo } from '@/lib/currencies';
+import { WalletDot } from '@/components/WalletBadge';
 import { useWallet } from '@/state/wallet';
 import { colors, fonts, radius, space, type } from '@/theme';
 
@@ -56,7 +57,10 @@ export default function Settings() {
     setPushBusy(true);
     try {
       if (!on && w.settings.pushToken) {
-        await disablePush(w.api, meta.address, w.settings.pushToken);
+        const token = w.settings.pushToken;
+        // Every wallet on this phone was subscribed: all of them are taken off.
+        await Promise.all(w.wallets.filter((x) => x.id !== meta.id).map((x) => w.api.pushUnsubscribe(x.address, token).catch(() => {})));
+        await disablePush(w.api, meta.address, token);
         await w.updateSettings({ pushToken: null });
       } else if (on) {
         const token = await enablePush(w.api, meta.address);
@@ -72,6 +76,20 @@ export default function Settings() {
 
   return (
     <Screen header={{ title: 'Settings' }}>
+      <Section title="Wallets">
+        <ListRow
+          leading={
+            <View style={{ width: 40, height: 40, borderRadius: 20, backgroundColor: colors.s3, alignItems: 'center', justifyContent: 'center' }}>
+              <WalletDot color={meta.color} size={14} />
+            </View>
+          }
+          title={meta.name}
+          subtitle={w.wallets.length > 1 ? `${w.wallets.length} wallets on this phone · switch, rename or add` : 'Rename it, or add another wallet'}
+          chevron
+          onPress={() => go('/wallets')}
+        />
+      </Section>
+
       <Section title="Security">
         <ListRow
           leading={<Avatar icon="key" tone={meta.backedUp ? 'success' : 'warn'} />}
@@ -146,7 +164,7 @@ export default function Settings() {
       <Section title="Danger zone">
         <ListRow
           leading={<Avatar icon="warning" tone="danger" />}
-          title="Remove wallet from this phone"
+          title={w.wallets.length > 1 ? `Remove ${meta.name} from this phone` : 'Remove wallet from this phone'}
           chevron
           onPress={() => go('/remove-wallet')}
         />

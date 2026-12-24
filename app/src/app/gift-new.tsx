@@ -16,6 +16,7 @@ import { executeSend, FeeChanged, hasUnresolvedSend, planSend, RefusedButSpent, 
 import { RefusedOverride } from '@/components/RefusedOverride';
 import { walletFeeLabel } from '@/lib/walletFee';
 import { storage, type GiftRecord } from '@/lib/storage';
+import { FromWallet } from '@/components/WalletBadge';
 import { useWallet } from '@/state/wallet';
 import { colors, fonts, space } from '@/theme';
 
@@ -100,7 +101,7 @@ export default function NewGift() {
     // is handed to the server (lib/send.ts submitLoop).
     let submitted = false;
     try {
-      const secretHex = await storage.readSecret();
+      const secretHex = await w.readSecret();
       const start = pickGiftIndex(w.gifts, await storage.giftHighWater());
       const fresh = await freshGiftIndex(w.api, start, async (i) => (await core.giftKey(secretHex, i)).address);
       index = fresh.index;
@@ -181,6 +182,7 @@ export default function NewGift() {
         <GiftCard theme={theme} amount={shownAmount} from={from.trim() || undefined} />
         {message.trim() ? <Body style={{ fontStyle: 'italic', textAlign: 'center' }}>“{message.trim()}”</Body> : null}
         <Card>
+          <FromWallet />
           <KeyValue label="They receive" value={`${shownAmount} NOID`} />
           {value ? <KeyValue label="Worth" value={value} /> : null}
           <KeyValue label="Their claim fee (you cover it)" value={`${formatNoid(fee)} NOID`} />

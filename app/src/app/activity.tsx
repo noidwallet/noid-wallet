@@ -11,7 +11,7 @@ import { colors, space, type } from '@/theme';
 /** Full activity list (virtualized, so long histories stay smooth), loading older pages as you scroll. */
 export default function Activity() {
   const w = useWallet();
-  const nameOf = makeNameOf(w.contacts);
+  const nameOf = makeNameOf(w.addressBook);
   const fiatOf = makeFiatOf(w.price, w.settings.currency);
   const hidden = !!w.settings.hideBalance;
   const [older, setOlder] = useState<HistoryItem[]>([]);

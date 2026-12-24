@@ -10,6 +10,7 @@ import { Icon } from '@/components/Icon';
 import { TokenRow } from '@/components/AssetRows';
 import { NftThumb } from '@/components/AssetSheet';
 import { NoidMark } from '@/components/SendPickers';
+import { WalletDot, WalletSheet } from '@/components/WalletBadge';
 import { HistoryRow, JournalRow, makeFiatOf, makeNameOf, PendingRow } from '@/components/TxRow';
 import { Avatar, Banner, Button, EmptyState, IconAction, IconButton, Link, ListRow, Skeleton, toast } from '@/components/ui';
 import { formatNoid, shortAddress } from '@/lib/amount';
@@ -36,6 +37,7 @@ export default function Home() {
   const w = useWallet();
   const { meta, balance, utxos, pending, history, status, error, refreshing, refresh, lockState, settings, price, lastUpdated } = w;
   const [showAllBanners, setShowAllBanners] = useState(false);
+  const [switcher, setSwitcher] = useState(false);
   const [cardSize, setCardSize] = useState({ width: 0, height: 0 });
   const now = useNow();
   const chain = useChain();
@@ -83,7 +85,7 @@ export default function Home() {
     void Haptics.selectionAsync();
     void w.updateSettings({ hideBalance: !settings.hideBalance });
   };
-  const nameOf = makeNameOf(w.contacts);
+  const nameOf = makeNameOf(w.addressBook);
   const fiatOf = makeFiatOf(price, settings.currency);
   const hidden = !!settings.hideBalance;
 
@@ -339,9 +341,35 @@ export default function Home() {
                 flexDirection: 'row',
                 alignItems: 'center',
                 justifyContent: 'space-between',
+                gap: space.md,
               }}
             >
-              <Text style={type.caption}>Total balance</Text>
+              {/* Which wallet this balance belongs to. With several wallets it opens the quick switcher. */}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Wallet: ${meta.name}. ${w.wallets.length > 1 ? 'Switch wallet' : 'Add or rename wallets'}`}
+                hitSlop={8}
+                onPress={() => (w.wallets.length > 1 ? setSwitcher(true) : go('/wallets'))}
+                style={({ pressed }) => ({
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: space.sm,
+                  minHeight: 36,
+                  flexShrink: 1,
+                  backgroundColor: pressed ? 'rgba(255,255,255,0.10)' : colors.highlight,
+                  borderRadius: radius.pill,
+                  paddingLeft: space.md,
+                  paddingRight: space.sm,
+                })}
+              >
+                <WalletDot color={meta.color} />
+                <Text style={{ color: colors.text, fontFamily: fonts.uiSemi, fontSize: 14, flexShrink: 1 }} numberOfLines={1} maxFontSizeMultiplier={1.3}>
+                  {meta.name}
+                </Text>
+                <View style={{ transform: [{ rotate: '90deg' }] }}>
+                  <Icon name="chevron" size={16} color={colors.textSecondary} />
+                </View>
+              </Pressable>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={hidden ? 'Show balance' : 'Hide balance'}
@@ -588,6 +616,18 @@ export default function Home() {
           )}
         </View>
       </ScrollView>
+      <WalletSheet
+        visible={switcher}
+        onClose={() => setSwitcher(false)}
+        onManage={() => {
+          setSwitcher(false);
+          go('/wallets');
+        }}
+        onPick={(id) => {
+          setSwitcher(false);
+          void w.switchWallet(id).catch((e: Error) => toast(e.message, 'danger'));
+        }}
+      />
     </SafeAreaView>
   );
 }

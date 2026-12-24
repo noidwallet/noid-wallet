@@ -98,7 +98,7 @@ export default function Request() {
   if (made) {
     const text = `Please send me ${amountStr ? `${amountStr} NOID` : 'NOID'}${cleanNote ? ` for ${cleanNote}` : ''}. Pay with the NOID wallet: ${link}`;
     const shareLink = () => Share.share({ message: text }).catch(() => {});
-    const nameOf = makeNameOf(w.contacts);
+    const nameOf = makeNameOf(w.addressBook);
 
     async function shareImage() {
       setShareError(null);

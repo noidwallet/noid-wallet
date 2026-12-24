@@ -498,7 +498,13 @@ export function liveRefusalsFor(address: string, now = Date.now(), height?: numb
   return liveRefusals(address, now, height);
 }
 
-/** For tests only. */
+/** A wallet removed from this phone takes its refusals with it. */
+export function forgetRefusals(address: string) {
+  refused = refused.filter((r) => r.address !== address);
+  persist();
+}
+
+/** Forget everything, and stop writing to disk (the last wallet was removed; tests). */
 export function resetRefusals() {
   refused = [];
   refusalStore = null;

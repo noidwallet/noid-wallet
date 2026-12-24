@@ -44,7 +44,7 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
       </Text>
       {button('Try again', () => void retry())}
       {button('Reload activity', () => {
-        storage.clearSnapshot();
+        void storage.clearSnapshots();
         void retry();
       })}
     </View>
@@ -90,6 +90,9 @@ function Routes() {
           <Stack.Screen name="index" />
           <Stack.Protected guard={!hasWallet}>
             <Stack.Screen name="welcome" />
+          </Stack.Protected>
+          {/* The first wallet, or one more from the Wallets screen: never behind the lock. */}
+          <Stack.Protected guard={!hasWallet || !locked}>
             <Stack.Screen name="create" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="restore" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="photo" options={{ animation: 'slide_from_right' }} />
@@ -104,6 +107,7 @@ function Routes() {
             <Stack.Screen name="receive" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="consolidate" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="settings" options={{ animation: 'slide_from_right' }} />
+            <Stack.Screen name="wallets" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="chain" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="backup" options={{ animation: 'slide_from_right' }} />
             <Stack.Screen name="tx/[txid]" options={{ animation: 'slide_from_right' }} />

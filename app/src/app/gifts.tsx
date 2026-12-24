@@ -44,7 +44,7 @@ export default function Gifts() {
     setNote(null);
     setScanning('Looking for your gifts…');
     try {
-      const secret = await storage.readSecret();
+      const secret = await w.readSecret();
       const found = await findLostGifts(
         w.api,
         (start, count) => core.giftAddresses(secret, start, count),

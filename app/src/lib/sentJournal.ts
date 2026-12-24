@@ -124,7 +124,13 @@ function persist() {
   }
 }
 
-/** For tests only. */
+/** A wallet removed from this phone takes its journal with it. */
+export function forgetJournal(address: string) {
+  entries = entries.filter((e) => e.address !== address);
+  persist();
+}
+
+/** Forget everything, and stop writing to disk (the last wallet was removed; tests). */
 export function resetJournal() {
   entries = [];
   store = null;

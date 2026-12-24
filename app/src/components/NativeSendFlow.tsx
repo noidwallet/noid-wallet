@@ -25,8 +25,8 @@ import { contactPick, scanResult } from '@/lib/scan';
 import { hasUnresolvedSend, RefusedButSpent, repeatReasons, RepeatUnconfirmed, SubmitUnknown, type Repeat, type Stage } from '@/lib/send';
 import { RepeatCard } from '@/components/RepeatCard';
 import { RefusedOverride } from '@/components/RefusedOverride';
-import { storage } from '@/lib/storage';
 import { formatUnits, nftKey, parseUnits, shortId, toBig } from '@/lib/tokenMath';
+import { FromWallet } from '@/components/WalletBadge';
 import { useWallet } from '@/state/wallet';
 import { colors, fonts, space, type } from '@/theme';
 
@@ -125,7 +125,7 @@ export function NativeSendFlow({
   const units = token ? parseUnits(amountText) : null;
   const tooMuch = units !== null && spendable !== null && BigInt(units) > spendable;
   const cleanTo = to.trim().toLowerCase();
-  const safety = checkAddress(cleanTo, w.contacts, w.sentTo);
+  const safety = checkAddress(cleanTo, w.addressBook, w.trusted);
   const recipientName = safety.kind === 'contact' ? safety.name : null;
   const online = !!w.settings.apiUrl && !!w.status && !w.error;
   const supported = !!w.status?.features?.nativeSend;
@@ -204,7 +204,7 @@ export function NativeSendFlow({
     setStep('sending');
     setError(null);
     try {
-      const secretHex = await storage.readSecret();
+      const secretHex = await w.readSecret();
       const { pending } = await executeNativeSend({
         api: w.api,
         secretHex,
@@ -370,13 +370,14 @@ export function NativeSendFlow({
           </Card>
         ) : safety.kind === 'new' ? (
           <Banner tone="warn">First time sending to this address. Confirm it with the person you are sending to.</Banner>
-        ) : safety.kind === 'contact' && !w.sentTo.includes(to) ? (
+        ) : safety.kind === 'contact' && !w.trusted.includes(to) ? (
           // A saved name is not proof: this phone has never sent to this address.
           <Banner tone="warn">
             First time sending to {safety.name}’s saved address. Check it is still the right one with the person you are sending to.
           </Banner>
         ) : null}
         <Card>
+          <FromWallet />
           <KeyValue label="NOID wallet fee" value={withFiat(review.walletFee)} />
           <KeyValue label="Network fee" value={withFiat(review.networkFee)} />
           <KeyValue label="Total in NOID" value={withFiat(review.noidDebit)} />
@@ -483,7 +484,7 @@ export function NativeSendFlow({
       />
       {!to ? (
         <RecentRecipients
-          recents={recentRecipients(w.contacts, w.sentTo)}
+          recents={recentRecipients(w.addressBook, w.sentTo)}
           onPick={(a) => {
             setTo(a);
             setToError(null);

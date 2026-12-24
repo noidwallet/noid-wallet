@@ -54,6 +54,15 @@ export function goRoot() {
 }
 
 /**
+ * After a wallet was added or removed. With the home screen underneath (one
+ * more wallet, or one of several removed) go back to it; otherwise let `/` pick.
+ */
+export function goAfterWalletChange(hadHome: boolean) {
+  if (hadHome && router.canDismiss()) router.dismissTo('/home');
+  else router.replace('/');
+}
+
+/**
  * Take over Android's hardware/gesture back button while this screen is
  * focused. Return true from `handler` to stay on the screen.
  */

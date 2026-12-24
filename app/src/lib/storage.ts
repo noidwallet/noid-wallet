@@ -1,7 +1,10 @@
 // On-device storage.
-// - The master secret lives only in SecureStore: on Android it is encrypted
+// - Wallet secrets live only in SecureStore: on Android it is encrypted
 //   with a key held in the Android Keystore and excluded from cloud backups
 //   (expo-secure-store config plugin).
+// - A phone can hold several wallets (lib/wallets.ts). The first keeps the
+//   names NOID always used; every other wallet's secret and files carry its
+//   own id, so one wallet's pending payments can never be read as another's.
 // - Pending transactions are public data (the finished, proven intent), kept
 //   in a plain app file so a send can be safely re-sent after a lost reply.
 import * as SecureStore from 'expo-secure-store';
@@ -12,9 +15,14 @@ import * as Crypto from 'expo-crypto';
 import { isAllowedServerUrl } from './api';
 import type { Currency } from './safety';
 import type { Refusal } from './send';
+import { MAIN_ID, chooseRegistry, emptyRegistry, fileFor, parseRegistry, suffixOf, type Registry, type WalletMeta, type WalletOrigin } from './wallets';
 
 const SECRET = 'noid.master.v1';
+/** The single wallet of NOID 1.3 and older (read once, to build the list). */
 const META = 'noid.meta.v1';
+/** The list of wallets, and a second copy written after it (see loadRegistry). */
+const REGISTRY = 'noid.wallets.v1';
+const REGISTRY_COPY = 'noid.wallets.v1.copy';
 const SETTINGS = 'noid.settings.v1';
 const INSTALL_ID = 'noid.install.v1';
 const PENDING_FILE = 'pending-v2.json';
@@ -41,16 +49,7 @@ export interface Snapshot {
   at: number;
 }
 
-export type WalletOrigin = 'generated' | 'imported' | 'photo';
-
-export interface WalletMeta {
-  keyId: string;
-  address: string;
-  keyIndex: number;
-  origin: WalletOrigin;
-  backedUp: boolean;
-  createdAt: number;
-}
+export type { WalletMeta, WalletOrigin };
 
 export type { Currency };
 
@@ -186,18 +185,62 @@ function writeFileJson(name: string, value: unknown) {
   tmp.moveSync(new File(Paths.document, name), { overwrite: true });
 }
 
+function deleteFiles(names: string[]) {
+  // Also the half-written copies, so an old wallet's list can never come back.
+  for (const name of [...names, ...names.map((n) => `${n}.tmp`)]) {
+    try {
+      const f = new File(Paths.document, name);
+      if (f.exists) f.delete();
+    } catch {
+      // nothing to remove
+    }
+  }
+}
+
+/** Files one wallet owns. */
+const walletFiles = (id: string) => [fileFor(PENDING_FILE, id), fileFor(SNAPSHOT_FILE, id)];
+/** Files that belong to a secret (shared by every wallet made from it). */
+const secretFiles = (secretId: string) => [fileFor(GIFTS_FILE, secretId)];
+/** Files shared by all wallets on this phone. Entries in them say which address they are about. */
+const SHARED_FILES = [CONTACTS_FILE, RECIPIENTS_FILE, REFUSALS_FILE, JOURNAL_FILE, CHAIN_FILE, SENT_ITEMS_FILE, PUBLISH_FILE];
+
 export const storage = {
-  async saveSecret(secretHex: string) {
-    await SecureStore.setItemAsync(SECRET, secretHex);
+  /** `secretId` says where it is kept: wallets made from one secret share it. */
+  async saveSecret(secretId: string, secretHex: string) {
+    await SecureStore.setItemAsync(`${SECRET}${suffixOf(secretId)}`, secretHex);
   },
   /** Only call right before a proof or a secret reveal, after the user unlocked. */
-  async readSecret(): Promise<string> {
-    const s = await SecureStore.getItemAsync(SECRET);
+  async readSecret(secretId: string): Promise<string> {
+    const s = await SecureStore.getItemAsync(`${SECRET}${suffixOf(secretId)}`);
     if (!s) throw new Error('This phone no longer has your wallet secret. Restore it from your backup.');
     return s;
   },
-  loadMeta: () => readJson<WalletMeta>(META),
-  saveMeta: (m: WalletMeta) => SecureStore.setItemAsync(META, JSON.stringify(m)),
+
+  /**
+   * The wallets on this phone. A phone coming from NOID 1.3 or older has one
+   * wallet and no list: the list is built around it, and its secret and files
+   * stay where they are.
+   *
+   * The list is written twice. If the first copy can't be read, the second is
+   * used, so one bad write can never hide a wallet whose secret is still here.
+   */
+  async loadRegistry(): Promise<Registry> {
+    const [primary, copy, legacy] = await Promise.all([readJson<unknown>(REGISTRY), readJson<unknown>(REGISTRY_COPY), readJson<unknown>(META)]);
+    const { registry, rebuilt } = chooseRegistry(primary, copy, legacy, Date.now());
+    // Saved so the wallet keeps the same details from now on. If this write
+    // fails, the older record is still there and the next start tries again.
+    if (rebuilt) await storage.saveRegistry(registry).catch(() => {});
+    return registry;
+  },
+  /** The first wallet's secret, if this phone has one (see the rescue in state/wallet.tsx). */
+  mainSecret: () => SecureStore.getItemAsync(SECRET).catch(() => null),
+  async saveRegistry(r: Registry) {
+    const text = JSON.stringify(r);
+    // Never write a list this app could not read back: that would hide every wallet in it.
+    if (!parseRegistry(JSON.parse(text))) throw new Error('Could not save your wallets. Nothing was changed.');
+    await SecureStore.setItemAsync(REGISTRY, text);
+    await SecureStore.setItemAsync(REGISTRY_COPY, text);
+  },
   async loadSettings(): Promise<Settings> {
     const s: Settings = { apiUrl: defaultApiUrl, ...((await readJson<Partial<Settings>>(SETTINGS)) ?? {}) };
     // A server address this build no longer accepts (plain http in a release
@@ -217,12 +260,13 @@ export const storage = {
     return id;
   },
 
-  loadPending(): PendingTx[] {
-    const parsed = readFileJson<unknown>(PENDING_FILE, []);
+  /** Pending payments of one wallet (by wallet id): never mixed with another's. */
+  loadPending(walletId: string): PendingTx[] {
+    const parsed = readFileJson<unknown>(fileFor(PENDING_FILE, walletId), []);
     return Array.isArray(parsed) ? (parsed as PendingTx[]) : [];
   },
-  savePending(p: PendingTx[]) {
-    writeFileJson(PENDING_FILE, p);
+  savePending(walletId: string, p: PendingTx[]) {
+    writeFileJson(fileFor(PENDING_FILE, walletId), p);
   },
 
   /** Refused payments still guarded against (see lib/send.ts). */
@@ -242,25 +286,19 @@ export const storage = {
   loadPriceGuard: () => readFileJson<Record<string, unknown>>(PRICE_GUARD_FILE, {}),
   savePriceGuard: (g: Record<string, unknown>) => writeFileJson(PRICE_GUARD_FILE, g),
 
-  loadSnapshot(address: string): Snapshot | null {
-    const s = readFileJson<Snapshot | null>(SNAPSHOT_FILE, null);
+  loadSnapshot(walletId: string, address: string): Snapshot | null {
+    const s = readFileJson<Snapshot | null>(fileFor(SNAPSHOT_FILE, walletId), null);
     return s && s.address === address && Array.isArray(s.utxos) ? s : null;
   },
-  /** Returns the time it was saved. */
-  /** Forget the saved balance and activity (they reload from the server). */
-  clearSnapshot() {
-    for (const name of [SNAPSHOT_FILE, `${SNAPSHOT_FILE}.tmp`]) {
-      try {
-        const f = new File(Paths.document, name);
-        if (f.exists) f.delete();
-      } catch {
-        // nothing to remove
-      }
-    }
+  /** Forget every wallet's saved balance and activity (they reload from the server). */
+  async clearSnapshots() {
+    const ids = [MAIN_ID, ...(await storage.loadRegistry().catch(() => emptyRegistry())).wallets.map((w) => w.id)];
+    deleteFiles([...new Set(ids)].map((id) => fileFor(SNAPSHOT_FILE, id)));
   },
-  saveSnapshot(s: Omit<Snapshot, 'at'>): number {
+  /** Returns the time it was saved. */
+  saveSnapshot(walletId: string, s: Omit<Snapshot, 'at'>): number {
     const at = Date.now();
-    writeFileJson(SNAPSHOT_FILE, { ...s, at });
+    writeFileJson(fileFor(SNAPSHOT_FILE, walletId), { ...s, at });
     return at;
   },
   /** Addresses this wallet has paid (used to spot look-alike addresses). */
@@ -286,12 +324,17 @@ export const storage = {
   saveContacts(c: Contact[]) {
     writeFileJson(CONTACTS_FILE, c);
   },
-  loadGifts(): GiftRecord[] {
-    const g = readFileJson<GiftRecord[]>(GIFTS_FILE, []);
+  /**
+   * Gifts belong to a secret (each gift's own secret is derived from it), so
+   * wallets made from one secret share one list and can never give two gifts
+   * the same number.
+   */
+  loadGifts(secretId: string): GiftRecord[] {
+    const g = readFileJson<GiftRecord[]>(fileFor(GIFTS_FILE, secretId), []);
     return Array.isArray(g) ? g : [];
   },
-  saveGifts(g: GiftRecord[]) {
-    writeFileJson(GIFTS_FILE, g);
+  saveGifts(secretId: string, g: GiftRecord[]) {
+    writeFileJson(fileFor(GIFTS_FILE, secretId), g);
   },
 
   /** What each token or NFT send carried, by txid ("1 NEMO"), for Activity. */
@@ -319,19 +362,26 @@ export const storage = {
     }
   },
 
-  async wipe() {
-    await Promise.all([SECRET, META].map((k) => SecureStore.deleteItemAsync(k)));
+  /** One wallet's own files. Its secret is a separate step (removeSecret). */
+  async removeWalletFiles(walletId: string) {
+    deleteFiles(walletFiles(walletId));
+    // The first wallet's old record too, so it can never be listed again from it.
+    if (walletId === MAIN_ID) await SecureStore.deleteItemAsync(META);
+  },
+  /** A secret no wallet uses any more, and the gifts list that went with it. */
+  async removeSecret(secretId: string) {
+    await SecureStore.deleteItemAsync(`${SECRET}${suffixOf(secretId)}`);
+    deleteFiles(secretFiles(secretId));
+  },
+
+  /** Everything, for every wallet in `r` (the last wallet was removed). */
+  async wipe(r: Registry) {
+    const secretIds = [...new Set([MAIN_ID, ...r.wallets.map((w) => w.secretId)])];
+    const walletIds = [...new Set([MAIN_ID, ...r.wallets.map((w) => w.id)])];
+    await Promise.all(secretIds.map((id) => SecureStore.deleteItemAsync(`${SECRET}${suffixOf(id)}`)));
+    await Promise.all([META, REGISTRY, REGISTRY_COPY].map((k) => SecureStore.deleteItemAsync(k)));
     // The price guard file stays: it holds the last trusted prices, not wallet
     // data, and without it the next wallet would trust the first price it sees.
-    const files = [PENDING_FILE, CONTACTS_FILE, GIFTS_FILE, SNAPSHOT_FILE, RECIPIENTS_FILE, REFUSALS_FILE, JOURNAL_FILE, CHAIN_FILE, SENT_ITEMS_FILE, PUBLISH_FILE];
-    // Also the half-written copies, so an old wallet's list can never come back.
-    for (const name of [...files, ...files.map((n) => `${n}.tmp`)]) {
-      try {
-        const f = new File(Paths.document, name);
-        if (f.exists) f.delete();
-      } catch {
-        // nothing to remove
-      }
-    }
+    deleteFiles([...walletIds.flatMap(walletFiles), ...secretIds.flatMap(secretFiles), ...SHARED_FILES]);
   },
 };

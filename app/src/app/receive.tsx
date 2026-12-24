@@ -7,6 +7,7 @@ import { Body, IconAction, Screen, toast } from '@/components/ui';
 import { useCopied } from '@/lib/clip';
 import { go } from '@/lib/nav';
 import { groupAddress } from '@/lib/safety';
+import { FromWallet } from '@/components/WalletBadge';
 import { useWallet } from '@/state/wallet';
 import { colors, radius, space, type } from '@/theme';
 
@@ -17,6 +18,8 @@ export default function Receive() {
 
   return (
     <Screen header={{ title: 'Receive NOID' }}>
+      {/* Which wallet this address belongs to, once there is more than one. */}
+      <FromWallet label="Into" />
       <Body muted style={{ textAlign: 'center' }}>
         Let the sender scan this code, or share your address. Only send NOID to it.
       </Body>

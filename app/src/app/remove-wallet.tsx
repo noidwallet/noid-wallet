@@ -1,7 +1,8 @@
 import { useState } from 'react';
 
 import { Banner, Body, Button, Field, Screen } from '@/components/ui';
-import { goRoot } from '@/lib/nav';
+import { goAfterWalletChange } from '@/lib/nav';
+import { shortAddress } from '@/lib/amount';
 import { hasUnresolvedSend } from '@/lib/send';
 import { useWallet } from '@/state/wallet';
 
@@ -10,13 +11,16 @@ export default function RemoveWallet() {
   const [confirm, setConfirm] = useState('');
   if (!w.meta) return null;
   const backedUp = w.meta.backedUp;
+  const several = w.wallets.length > 1;
+  /** Another wallet here is made from the same secret: the secret stays on the phone for it. */
+  const secretStays = w.wallets.some((x) => x.id !== w.meta!.id && x.secretId === w.meta!.secretId);
   const openGifts = w.gifts.filter((g) => !g.hidden && g.status === 'funded').length;
   // This phone's record of an unconfirmed payment is what stops it being paid twice.
   const unresolved = hasUnresolvedSend(w.pending);
 
   return (
     <Screen
-      header={{ title: 'Remove wallet' }}
+      header={{ title: several ? `Remove ${w.meta.name}` : 'Remove wallet' }}
       footer={
         <Button
           title="Remove wallet"
@@ -26,14 +30,18 @@ export default function RemoveWallet() {
           onPress={async () => {
             if (!(await w.confirmUser('Remove this wallet'))) return;
             await w.removeWallet();
-            goRoot();
+            goAfterWalletChange(several);
           }}
         />
       }
     >
       {backedUp ? (
         <Body muted>
+          {several
+            ? `Only ${w.meta.name} (${shortAddress(w.meta.address, 6)}) is removed. Your other wallets stay. `
+            : ''}
           Your NOID stays on the network, but this phone forgets the wallet. You can only get back in with your 64-character secret.
+          {secretStays ? ' Its secret stays on this phone, because another wallet here is made from it.' : ''}
         </Body>
       ) : (
         <Banner tone="danger" icon="key">

@@ -25,13 +25,13 @@ async function copy(text: string, what: string) {
 
 export default function TxDetail() {
   const { txid } = useLocalSearchParams<{ txid: string }>();
-  const { api, history, pending, contacts, price, settings } = useWallet();
+  const { api, history, pending, addressBook, price, settings } = useWallet();
   const copied = useCopied();
   const [status, setStatus] = useState<TxStatus | null>(null);
   const [lookupDone, setLookupDone] = useState(false);
   const item = history.find((h) => h.txid === txid);
   const pend = pending.find((p) => p.txid === txid);
-  const nameOf = makeNameOf(contacts);
+  const nameOf = makeNameOf(addressBook);
   const fiatOf = makeFiatOf(price, settings.currency);
 
   useEffect(() => {

@@ -6,13 +6,12 @@ import { SecretView } from '@/components/SecretView';
 import { Banner, Body, Button, Field, KeyValue, Screen, SuccessMark, Title } from '@/components/ui';
 import { onRelock } from '@/lib/lockEvents';
 import { goBack, useHardwareBack } from '@/lib/nav';
-import { storage } from '@/lib/storage';
 import { useWallet } from '@/state/wallet';
 import { colors, space } from '@/theme';
 
 export default function Backup() {
   usePreventScreenCapture('backup');
-  const { meta, confirmUser, markBackedUp } = useWallet();
+  const { meta, wallets, confirmUser, markBackedUp, readSecret } = useWallet();
   const [secret, setSecret] = useState<string | null>(null);
   const [denied, setDenied] = useState(false);
   // Why the secret is hidden: the unlock was cancelled, or the app re-locked.
@@ -51,7 +50,7 @@ export default function Backup() {
       setRelocked(false);
       return;
     }
-    setSecret(await storage.readSecret());
+    setSecret(await readSecret());
   }
 
   useEffect(() => {
@@ -60,12 +59,14 @@ export default function Backup() {
         setDenied(true);
         return;
       }
-      setSecret(await storage.readSecret());
+      setSecret(await readSecret());
     })();
     return () => setSecret(null);
-  }, [confirmUser]);
+  }, [confirmUser, readSecret]);
 
   if (!meta) return null;
+  /** Every wallet on this phone made from the same secret, this one included. */
+  const siblings = wallets.filter((x) => x.secretId === meta.secretId).sort((a, b) => a.keyIndex - b.keyIndex);
 
   if (step === 'done') {
     return (
@@ -178,6 +179,13 @@ export default function Backup() {
           <Body muted>Write these 64 characters on paper. They restore this wallet on any phone or on the desktop wallet.</Body>
           <SecretView secretHex={secret} />
           <KeyValue label="Wallet ID" value={meta.keyId} />
+          {siblings.length > 1 || meta.keyIndex > 0 ? (
+            <Body muted>
+              This one secret holds {siblings.length === 1 ? 'this wallet' : `${siblings.length} wallets on this phone`}:{' '}
+              {siblings.map((x) => `${x.name} (address ${x.keyIndex + 1})`).join(', ')}. After restoring the secret, pick the address with your
+              balance, then add the others in Wallets → New wallet, same backup.
+            </Body>
+          ) : null}
           <Banner tone="warn">Keep it offline. Don’t screenshot it or paste it into chats or cloud notes.</Banner>
         </>
       ) : null}

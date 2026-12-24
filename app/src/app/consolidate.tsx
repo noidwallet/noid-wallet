@@ -7,7 +7,7 @@ import { formatNoid } from '@/lib/amount';
 import type { ConsolidationPlan } from '@/lib/core';
 import { goHome, useHardwareBack } from '@/lib/nav';
 import { executeConsolidation, FeeChanged, planConsolidation, SubmitUnknown } from '@/lib/send';
-import { storage } from '@/lib/storage';
+import { FromWallet } from '@/components/WalletBadge';
 import { useWallet } from '@/state/wallet';
 import { colors, space, type } from '@/theme';
 
@@ -44,7 +44,7 @@ export default function Consolidate() {
     setSending(true);
     setError(null);
     try {
-      const secretHex = await storage.readSecret();
+      const secretHex = await w.readSecret();
       await executeConsolidation({
         api: w.api,
         secretHex,
@@ -101,6 +101,7 @@ export default function Consolidate() {
           </View>
           <Card>
             {plan.untouchedCount > 0 ? <KeyValue label="Pieces left as they are" value={String(plan.untouchedCount)} /> : null}
+            <FromWallet label="Wallet" />
             <KeyValue label="Network fee" value={`${formatNoid(plan.fee)} NOID`} />
             <KeyValue label="Balance after" value={`${formatNoid(plan.balanceAfter)} NOID`} />
           </Card>

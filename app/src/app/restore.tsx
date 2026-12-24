@@ -6,7 +6,7 @@ import { Pressable, Text, View } from 'react-native';
 import { Banner, Body, Button, Card, Field, KeyValue, Screen, Skeleton, toast } from '@/components/ui';
 import { formatNoid, shortAddress } from '@/lib/amount';
 import { core } from '@/lib/core';
-import { go, goRoot } from '@/lib/nav';
+import { go, goAfterWalletChange } from '@/lib/nav';
 import { useWallet } from '@/state/wallet';
 import { colors, radius, space, type } from '@/theme';
 
@@ -21,7 +21,7 @@ interface Candidate {
 
 export default function Restore() {
   usePreventScreenCapture('restore');
-  const { createWallet, api } = useWallet();
+  const { createWallet, api, wallets } = useWallet();
   const [secret, setSecret] = useState('');
   const [keyId, setKeyId] = useState<string | null>(null);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
@@ -85,8 +85,9 @@ export default function Restore() {
     setRestoreError(null);
     setBusy(true);
     try {
+      const adding = wallets.length > 0;
       await createWallet(clean, 'imported', chosen);
-      goRoot();
+      goAfterWalletChange(adding);
     } catch (e) {
       setRestoreError((e as Error).message);
       setBusy(false);
@@ -104,6 +105,12 @@ export default function Restore() {
         )
       }
     >
+      {wallets.length > 0 ? (
+        <Banner tone="warn" icon="warning">
+          Only add a wallet whose secret you made yourself. If someone else gave you this secret, they can take everything sent to that
+          wallet.
+        </Banner>
+      ) : null}
       <Body muted>Enter your 64-character secret. It is the same one the desktop Parano1d wallet shows under Export.</Body>
       <Field
         label="Secret"

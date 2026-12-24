@@ -17,6 +17,7 @@ import { go, goHome, useHardwareBack } from '@/lib/nav';
 import { fiat } from '@/lib/safety';
 import { scanResult } from '@/lib/scan';
 import { executeSweep, hasUnresolvedSend, planSweep, SubmitUnknown, type Stage } from '@/lib/send';
+import { FromWallet } from '@/components/WalletBadge';
 import { useWallet } from '@/state/wallet';
 import { colors, space } from '@/theme';
 
@@ -212,6 +213,7 @@ export default function Claim() {
         ) : null}
         {view === 'ready' && plan ? (
           <Card>
+            <FromWallet label="Into" />
             <KeyValue label="You receive" value={`${formatNoid(plan.amount)} NOID`} />
             {value ? <KeyValue label="Worth" value={value} /> : null}
             <KeyValue label="Claim fee" value={`${formatNoid(plan.fee)} NOID (paid from the gift)`} />

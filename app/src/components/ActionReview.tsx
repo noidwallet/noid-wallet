@@ -18,7 +18,7 @@ import { fiat } from '@/lib/safety';
 import { RefusedButSpent, repeatReasons, RepeatUnconfirmed, SubmitUnknown, type Repeat, type Stage } from '@/lib/send';
 import { RepeatCard } from '@/components/RepeatCard';
 import { RefusedOverride } from '@/components/RefusedOverride';
-import { storage } from '@/lib/storage';
+import { FromWallet } from '@/components/WalletBadge';
 import { useWallet } from '@/state/wallet';
 import { colors, space, type } from '@/theme';
 
@@ -128,7 +128,7 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
     setStep('sending');
     setError(null);
     try {
-      const secretHex = await storage.readSecret();
+      const secretHex = await w.readSecret();
       const { pending } = await executeNativeAction({
         api: w.api,
         secretHex,
@@ -263,6 +263,7 @@ export function ActionReview({ job: initial, onBack }: { job: ActionJob; onBack:
         </Card>
       ) : null}
       <Card>
+        <FromWallet />
         <KeyValue label="NOID wallet fee" value={withFiat(r.walletFee)} />
         <KeyValue label="Network fee" value={withFiat(r.networkFee)} />
         <KeyValue label="Total fees" value={withFiat(r.noidDebit)} />

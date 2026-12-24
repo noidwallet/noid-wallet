@@ -6,13 +6,13 @@ import { Icon } from '@/components/Icon';
 import { SecretView } from '@/components/SecretView';
 import { Banner, Body, Button, Field, KeyValue, Screen, Title } from '@/components/ui';
 import { core, type NewKey } from '@/lib/core';
-import { goRoot, useHardwareBack } from '@/lib/nav';
+import { goAfterWalletChange, useHardwareBack } from '@/lib/nav';
 import { useWallet } from '@/state/wallet';
 import { colors, space, type } from '@/theme';
 
 export default function Create() {
   usePreventScreenCapture('create');
-  const { createWallet } = useWallet();
+  const { createWallet, wallets } = useWallet();
   const [key, setKey] = useState<NewKey | null>(null);
   const [step, setStep] = useState<'show' | 'confirm'>('show');
   const [check, setCheck] = useState('');
@@ -111,8 +111,9 @@ export default function Create() {
           onPress={async () => {
             setBusy(true);
             try {
+              const adding = wallets.length > 0;
               await createWallet(key.secretHex, 'generated');
-              goRoot();
+              goAfterWalletChange(adding);
             } catch (e) {
               setError((e as Error).message);
               setBusy(false);

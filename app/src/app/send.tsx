@@ -38,8 +38,8 @@ import { executeSend, FeeChanged, hasUnresolvedSend, planSend, RefusedButSpent, 
 import { RepeatCard } from '@/components/RepeatCard';
 import { RefusedOverride } from '@/components/RefusedOverride';
 
-import { storage } from '@/lib/storage';
 import { maxSendable, WALLET_FEE_TEXT, walletFeeLabel } from '@/lib/walletFee';
+import { FromWallet } from '@/components/WalletBadge';
 import { useWallet } from '@/state/wallet';
 import { colors, fonts, radius, space, type } from '@/theme';
 
@@ -175,7 +175,7 @@ function NoidSend({
   const lockedSlots = new Set(w.pending.flatMap((p) => p.inputSlots));
   const available = w.utxos.filter((u) => !lockedSlots.has(u.slotIndex)).reduce((s, u) => s + u.value, 0);
   const cleanTo = to.trim().toLowerCase();
-  const safety = checkAddress(cleanTo, w.contacts, w.sentTo);
+  const safety = checkAddress(cleanTo, w.addressBook, w.trusted);
   const contactForTo = safety.kind === 'contact' ? safety.name : null;
 
   const tooMuch = !!amount && amount > available;
@@ -201,7 +201,7 @@ function NoidSend({
   };
 
   // Recent people to pay: contacts first, then addresses you paid before.
-  const recents = recentRecipients(w.contacts, w.sentTo);
+  const recents = recentRecipients(w.addressBook, w.sentTo);
   // NOID, a token or an NFT: offered when there is something else to send.
   const canSendOthers =
     !!w.status?.features?.nativeSend && ((shownHoldings?.tokens.length ?? 0) > 0 || (shownHoldings?.nfts.length ?? 0) > 0);
@@ -276,7 +276,7 @@ function NoidSend({
     setStep('sending');
     setError(null);
     try {
-      const secretHex = await storage.readSecret();
+      const secretHex = await w.readSecret();
       const { built, pending } = await executeSend({
         api: w.api,
         secretHex,
@@ -535,7 +535,7 @@ function NoidSend({
           </Card>
         ) : safety.kind === 'new' ? (
           <Banner tone="warn">First time paying this address. Confirm it with the person you are paying.</Banner>
-        ) : safety.kind === 'contact' && !w.sentTo.includes(to) ? (
+        ) : safety.kind === 'contact' && !w.trusted.includes(to) ? (
           // A saved name is not proof: this phone has never paid this address.
           <Banner tone="warn">
             First time paying {safety.name}’s saved address. Check it is still the right one with the person you are paying.
@@ -543,6 +543,7 @@ function NoidSend({
         ) : null}
         <RepeatCard reasons={repeats} checked={checkedRepeat} onToggle={() => setCheckedRepeat((v) => !v)} />
         <Card>
+          <FromWallet />
           {plan.walletFee > 0 ? <KeyValue label={walletFeeLabel(plan.amount, plan.walletFee)} value={withFiat(plan.walletFee)} /> : null}
           <KeyValue label="Network fee" value={withFiat(plan.fee)} />
           <KeyValue label="Total" value={withFiat(plan.totalSpend)} />
