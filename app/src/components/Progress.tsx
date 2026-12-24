@@ -10,7 +10,7 @@ const STEPS: { stage: Stage; label: string }[] = [
   { stage: 'submitting', label: 'Sending to the network' },
 ];
 
-const ORDER: Record<Stage, number> = { preparing: 0, retrying: 0, forging: 1, submitting: 2 };
+const ORDER: Record<Stage, number> = { preparing: 0, retrying: 0, waiting: 0, forging: 1, submitting: 2 };
 
 /**
  * Three-step checklist for a send, gift or claim. Securing the payment (the
@@ -46,6 +46,7 @@ export function SendProgress({ stage, title, signing }: { stage: Stage; title: s
               <Text style={[type.body, { color: done || active ? colors.text : colors.faint }]}>
                 {s.stage === 'forging' && signing ? signing : s.label}
                 {active && stage === 'retrying' ? ' (new block, trying again)' : ''}
+                {active && stage === 'waiting' ? ' (waiting for the next block)' : ''}
               </Text>
             </View>
           );

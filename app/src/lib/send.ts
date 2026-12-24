@@ -541,7 +541,7 @@ export class SubmitUnknown extends Error {
   }
 }
 
-export type Stage = 'preparing' | 'forging' | 'submitting' | 'retrying';
+export type Stage = 'preparing' | 'forging' | 'submitting' | 'retrying' | 'waiting';
 
 // Loaded lazily so this module (and its tests) can run without the native module.
 async function getCore() {
@@ -565,6 +565,34 @@ interface Common {
   acknowledgedRepeat?: boolean;
   /** Test hook; defaults to the Rust core. */
   forge?: Forge;
+  /** Test hook; defaults to a real pause. */
+  wait?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Every payment carries the network's current epoch marker, which changes
+ * every 144 blocks. A payment prepared just before a change is refused just
+ * after it ("stale_anchor") and is simply built again. Seen on mainnet at an
+ * epoch change: three payments in ten seconds, each built from fresh data,
+ * all refused. So after two such refusals in a row the next try waits for the
+ * chain to move on by a block, for at most NEXT_BLOCK_WAIT_MS.
+ */
+export const NEXT_BLOCK_WAIT_MS = 45_000;
+const NEXT_BLOCK_POLL_MS = 3_000;
+const NEXT_BLOCK_SETTLE_MS = 2_000;
+export const STALE_ANCHOR_TEXT = 'The network kept changing while your payment was being prepared. Nothing was sent. Try again in a minute.';
+
+async function nextBlock(api: Api, fromHeight: number, wait: (ms: number) => Promise<void>) {
+  for (let waited = 0; waited < NEXT_BLOCK_WAIT_MS; waited += NEXT_BLOCK_POLL_MS) {
+    await wait(NEXT_BLOCK_POLL_MS);
+    // The height only decides how long to wait: a wrong one costs time, never money.
+    const height = await api.status().then(
+      (s) => s.height,
+      () => null,
+    );
+    if (height !== null && height > fromHeight) break;
+  }
+  await wait(NEXT_BLOCK_SETTLE_MS);
 }
 
 export function hasUnresolvedSend(pending: PendingTx[]) {
@@ -632,6 +660,9 @@ export async function submitLoop(
     throw new Error('Your last send is still being checked. Wait until it shows as sent or failed.');
   }
   let lastError: unknown;
+  const wait = c.wait ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  /** "A new block arrived" refusals in a row. */
+  let stale = 0;
   for (let attempt = 0; attempt < 3; attempt++) {
     c.onStage?.(attempt === 0 ? 'preparing' : 'retrying', attempt);
     const { utxos, plan, outputs } = await build();
@@ -715,13 +746,22 @@ export async function submitLoop(
       // proof format changed, so build it again once (with the new format).
       const upgradeRace = e.code === 'rejected' && prep.height + 1 < V2_1_ACTIVATION && prep.height + 1 >= V2_1_ACTIVATION - 3;
       if (!e.retryable && !(upgradeRace && attempt === 0)) throw e;
-      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+      stale = e.code === 'stale_anchor' ? stale + 1 : 0;
+      if (attempt === 2) break;
+      if (stale >= 2) {
+        c.onStage?.('waiting', attempt);
+        await nextBlock(c.api, prep.height, wait);
+      } else await wait(400 * (attempt + 1));
       continue;
     }
     // Accepted is the server's word: every refusal stays guarded (see Refusal).
     const sent: PendingTx = { ...record, state: 'submitted' };
     await c.record(sent);
     return { built, pending: sent };
+  }
+  // Refused every time for the same reason: say what happened and what to do, in plain words.
+  if (lastError instanceof ApiError && lastError.code === 'stale_anchor') {
+    throw new ApiError('stale_anchor', STALE_ANCHOR_TEXT, lastError.status, true);
   }
   throw lastError instanceof Error ? lastError : new Error('The transaction could not be sent. Try again.');
 }

@@ -19,6 +19,7 @@ import {
   setRefusalStore,
   settleConfirmed,
   CONFIRM_SETTLE_MS,
+  STALE_ANCHOR_TEXT,
   steerToRefused,
   submitLoop,
   SubmitUnknown,
@@ -620,4 +621,50 @@ test('a collection, mint or burn saved by 1.3.1 (no action key) counts for any a
   assert.equal(repeatReasons('o1me', null, [], [], Date.now(), 1, 'mint:abc:def').length, 1);
   assert.equal(repeatReasons('o1me', 'o1x', [], [], Date.now(), 1).length, 0);
   resetJournal();
+});
+
+test('epoch change: after two "new block" refusals in a row the phone waits for the next block, then sends', async () => {
+  const h = harness(['stale', 'stale', 'ok'], 143);
+  const waits: number[] = [];
+  const stages: string[] = [];
+  let polls = 0;
+  // The chain moves on at the third look.
+  (h.common.api as unknown as { status: () => Promise<{ height: number }> }).status = async () => ({ height: ++polls >= 3 ? 144 : 143 });
+  const res = await submitLoop(
+    { ...h.common, wait: async (ms: number) => void waits.push(ms), onStage: (s: string) => void stages.push(s) },
+    'send',
+    'o1to',
+    9000,
+    h.build,
+  );
+  assert.equal(h.calls.forge, 3, 'each try is built again from fresh data');
+  assert.equal(res.pending.txid, 'tx3');
+  assert.deepEqual([...h.store.values()].map((p) => [p.txid, p.state]), [['tx3', 'submitted']], 'the refused ones are gone');
+  // A short pause after the first refusal; after the second, a look every 3 s until the height moves, then 2 s more.
+  assert.deepEqual(waits, [400, 3000, 3000, 3000, 2000]);
+  assert.ok(stages.includes('waiting'), 'and the screen says it is waiting for the next block');
+});
+
+test('epoch change: refused three times, nothing is kept and the message says what to do', async () => {
+  const h = harness(['stale', 'stale', 'stale'], 143);
+  const waits: number[] = [];
+  // A server that never reports a new block (or cannot be reached) only costs time, and a bounded amount.
+  (h.common.api as unknown as { status: () => Promise<{ height: number }> }).status = async () => {
+    throw new Error('offline');
+  };
+  await assert.rejects(
+    submitLoop({ ...h.common, wait: async (ms: number) => void waits.push(ms) }, 'send', 'o1to', 9000, h.build),
+    (e: Error) => e instanceof ApiError && e.code === 'stale_anchor' && e.message === STALE_ANCHOR_TEXT && !e.ambiguous,
+  );
+  assert.equal(h.calls.forge, 3);
+  assert.equal(h.store.size, 0, 'no record of a payment that was never sent');
+  assert.equal(waits.reduce((a, b) => a + b, 0), 400 + 45_000 + 2000, 'at most 45 s of waiting, then one last try');
+  assert.equal(liveRefusalsFor('o1me').length > 0, true, 'and each refusal is still remembered');
+});
+
+test('a single "new block" refusal is retried at once, as before', async () => {
+  const h = harness(['stale', 'ok'], 143);
+  const waits: number[] = [];
+  await submitLoop({ ...h.common, wait: async (ms: number) => void waits.push(ms) }, 'send', 'o1to', 9000, h.build);
+  assert.deepEqual(waits, [400]);
 });
