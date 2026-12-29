@@ -1,4 +1,4 @@
-# Security review brief: NOID wallet (main branch, 1.3.2 released Dec 9, 2026)
+# Security review brief: NOID wallet (main branch, 1.4.0 released Dec 29, 2026)
 
 NOID is an Android wallet for Parano1d. Keys stay on the phone; the phone
 builds and proves every transaction itself (the official GKR authorization
@@ -176,14 +176,14 @@ fees, or withhold transactions; it can't spend. Defences in
   (`app/src/lib/priceGuard.ts`). A server could still walk the price down by
   half a day. From 1.3.2 the first anchor for a currency is set only when the
   server's NOID price in US dollars is within 1.5 times (either way) of the
-  one the phone fetches from CoinPaprika itself, and the currency's exchange
+  one the phone fetches itself from a public price site (CoinGecko, or CoinPaprika as a backup: `app/src/lib/directPrice.ts`), and the currency's exchange
   rate is within two times of a rough rate built into the app (`fxBounds.ts`, refreshed
   each release); until then amounts can't be typed in that currency. Whether
   a price is the phone's own is decided in the app, never by the price's
   `source` text. Exchange rates still come only from the server, so the
   first value can be off by up to 1.5 times on the dollar price and 2 times
-  on the rate, 3 times together. If CoinPaprika has no recent NOID quote or
-  can't be reached, amounts can't be typed in a new currency. Anchors are kept when a wallet is removed. An anchor follows the market only while its currency is in use; one older than two days is cross-checked again like a first value (falling back to the old rules when the phone can't get its own price), so a currency picked again after a big move isn't stuck. A value more than 50% off a recent anchor (a real big move) is also believed at once when the phone's own price agrees. Every cross-checked anchor is set at the value the phone's own price gives, not the server's, so the cross-check's leeway can't be stacked on the 50% band later. The review screen
+  on the rate, 3 times together. If neither price site has a recent NOID quote or
+  can be reached, amounts can't be typed in a new currency. Anchors are kept when a wallet is removed. An anchor follows the market only while its currency is in use; one older than two days is cross-checked again like a first value (falling back to the old rules when the phone can't get its own price), so a currency picked again after a big move isn't stuck. A value more than 50% off a recent anchor (a real big move) is also believed at once when the phone's own price agrees. Every cross-checked anchor is set at the value the phone's own price gives, not the server's, so the cross-check's leeway can't be stacked on the 50% band later. The review screen
   always shows the NOID amount and warns when a payment is half the balance
   or more.
 - Release builds talk to servers over https only.
@@ -403,6 +403,29 @@ The phone verifies the server's chain of block headers itself.
   from the client's intent (as the official web wallet's receipt endpoint
   appears to) the intended route for third-party wallets?
 
+## Several wallets and epoch changes (1.4.0)
+
+- Up to 5 wallets on one phone; a wallet is one address (`app/src/lib/wallets.ts`,
+  `app/src/state/wallet.tsx`). A wallet either has a secret of its own or is the
+  next address number of a secret already on the phone. Every secret has its own
+  SecureStore entry and is deleted only when no wallet uses it any more.
+- The wallet list is kept in SecureStore with a second copy and is read strictly:
+  a damaged list is refused whole, and the copy, or the single wallet of an older
+  NOID, is used instead. A phone that has a secret but no readable list rebuilds
+  the first wallet from that secret, and adding a wallet never overwrites a
+  working secret. Changes to the list run one at a time.
+- Pending payments and saved balances are kept per wallet, gift cards per secret,
+  and the refusal memory and sent journal per address, so a payment made from one
+  wallet is still guarded while another wallet is on screen. Switching wallets is
+  refused while a payment is being submitted.
+- Links from outside the app cannot open the screens that add a wallet.
+- Privacy: the wallet server sees which addresses one phone asks about and can
+  link them. The Wallets screen says so.
+- Epoch changes: a payment refused twice in a row for a stale epoch anchor waits
+  for the next block (up to 45 s) before its last try; if that is refused too,
+  nothing is kept and the app says to try again (`app/src/lib/send.ts`). This
+  covers NOID sends, gift cards, combining and claims, not token or NFT sends.
+
 ## Known limits
 
 - Privacy: the server sees which addresses a phone asks about and its IP.
@@ -439,11 +462,14 @@ The phone verifies the server's chain of block headers itself.
   `core/src/api.rs`).
 - Photo Key refuses TIFF files with JPEG compression and checks every JPEG
   twice (fast and plain decoder) for portability.
-- The NOID price can come from CoinPaprika directly from the phone when the
-  server is blocked, and the phone asks CoinPaprika to cross-check the first
+- The NOID price can come from a public price site directly from the phone when the
+  server is blocked (CoinGecko first, CoinPaprika as a backup; CoinPaprika stopped
+  serving NOID in December 2026, which is why there are two), and the phone asks
+  the same sites to cross-check the first
   price of a currency (section 3; at most every two minutes until that
-  currency has an anchor). CoinPaprika sees the phone's IP
-  address and nothing about the wallet. Like the server's price it converts typed currency
+  currency has an anchor). The price site sees the phone's IP
+  address and nothing about the wallet. CoinGecko's keyless API is used; its terms ask for a
+  "Powered by CoinGecko" credit (shown on the currency screen) and reserve commercial use for paid plans. Like the server's price it converts typed currency
   amounts only when fresh and passing the guard above; "≈" values hide after
   an hour.
 - Android 7+ on 64-bit phones only.
