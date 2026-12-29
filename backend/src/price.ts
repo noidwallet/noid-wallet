@@ -1,6 +1,6 @@
 import { readBounded } from "./http.js";
-// NOID price in USD (from SafeTrade's public Peatio API, or CoinPaprika's
-// mirror of it) plus exchange rates for the currencies the wallet can show
+// NOID price in USD (from SafeTrade's public Peatio API, or CoinGecko's or
+// CoinPaprika's mirror of it) plus exchange rates for the currencies the wallet can show
 // (from a public FX feed). Display only: the wallet never uses these numbers
 // to decide amounts or fees.
 
@@ -50,13 +50,16 @@ export const SAFETRADE_BASES = [
   "https://safe.trade/api/v2/peatio/public",
 ];
 /**
- * Fallback: CoinPaprika mirrors SafeTrade's NOID markets and has a free,
- * keyless API. SafeTrade's own API sits behind a bot wall that refuses
- * server requests from many networks.
+ * Fallbacks: CoinGecko and CoinPaprika mirror SafeTrade's NOID market and
+ * answer without a key. SafeTrade's own API sits behind a bot wall that
+ * refuses server requests from many networks. Two mirrors, because one can
+ * stop listing NOID without notice: CoinPaprika did in December 2026.
  */
+export const GECKO_PRICE_URL =
+  "https://api.coingecko.com/api/v3/simple/price?ids=parano1d&vs_currencies=usd&include_last_updated_at=true";
 export const PAPRIKA_MARKETS_URL = "https://api.coinpaprika.com/v1/coins/noid-parano1d/markets";
-/** A mirrored market quote older than this is not trusted as "current". */
-const PAPRIKA_MAX_AGE_MS = 2 * 60 * 60_000;
+/** A mirrored quote older than this is not trusted as "current". */
+const MIRROR_MAX_AGE_MS = 2 * 60 * 60_000;
 const FX_URL = "https://open.er-api.com/v6/latest/USD";
 const USD_LIKE = new Set(["usdt", "usdc", "usd"]);
 
@@ -124,10 +127,26 @@ export function noidUsdFromPaprika(markets: unknown, now: number): number | null
       volume: Number(m.quotes?.USD?.volume_24h) || 0,
       at: Date.parse(m.last_updated ?? ""),
     }))
-    .filter((m) => m.pair.startsWith("NOID/") && sanePrice(m.price) && Number.isFinite(m.at) && now - m.at <= PAPRIKA_MAX_AGE_MS && m.at - now < 5 * 60_000);
+    .filter((m) => m.pair.startsWith("NOID/") && sanePrice(m.price) && Number.isFinite(m.at) && now - m.at <= MIRROR_MAX_AGE_MS && m.at - now < 5 * 60_000);
   if (usable.length === 0) return null;
   usable.sort((a, b) => Number(b.pair === "NOID/USDT") - Number(a.pair === "NOID/USDT") || b.volume - a.volume);
   return usable[0]?.price ?? null;
+}
+
+/**
+ * NOID price in USD from CoinGecko's simple price answer, if CoinGecko updated
+ * it in the last two hours. Pure; unit-tested.
+ */
+export function noidUsdFromGecko(body: unknown, now: number): number | null {
+  if (!body || typeof body !== "object") return null;
+  const coin = (body as Record<string, unknown>).parano1d;
+  if (!coin || typeof coin !== "object") return null;
+  const { usd, last_updated_at: stamp } = coin as { usd?: unknown; last_updated_at?: unknown };
+  if (typeof usd !== "number" || !sanePrice(usd)) return null;
+  // CoinGecko counts in seconds.
+  const at = typeof stamp === "number" ? stamp * 1000 : NaN;
+  if (!Number.isFinite(at) || now - at > MIRROR_MAX_AGE_MS || at - now >= 5 * 60_000) return null;
+  return usd;
 }
 
 async function defaultFetchJson(url: string): Promise<unknown> {
@@ -169,6 +188,7 @@ export class PriceFeed {
       /** Serve the last good price this long when the sources are down. */
       maxStaleMs?: number;
       bases?: string[];
+      geckoUrl?: string;
       paprikaUrl?: string;
       log?: (msg: string) => void;
       now?: () => number;
@@ -256,6 +276,13 @@ export class PriceFeed {
       } catch (e) {
         errors.push((e as Error).message);
       }
+    }
+    try {
+      const usd = noidUsdFromGecko(await this.fetchJson(this.opts.geckoUrl ?? GECKO_PRICE_URL), this.now());
+      if (usd) return { usd, source: "SafeTrade via CoinGecko" };
+      errors.push("coingecko: no recent NOID price");
+    } catch (e) {
+      errors.push((e as Error).message);
     }
     try {
       const usd = noidUsdFromPaprika(await this.fetchJson(this.opts.paprikaUrl ?? PAPRIKA_MARKETS_URL), this.now());

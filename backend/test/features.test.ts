@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { openDb } from "../src/db.js";
 import { Indexer } from "../src/indexer.js";
-import { noidUsdFromPaprika, noidUsdFromPeatio, PriceFeed, saneRates } from "../src/price.js";
+import { noidUsdFromGecko, noidUsdFromPaprika, noidUsdFromPeatio, PriceFeed, saneRates } from "../src/price.js";
 import { message, Notifier, type PushSender } from "../src/push.js";
 import { RpcError } from "../src/rpc.js";
 import { buildServer, clientKey } from "../src/server.js";
@@ -107,6 +107,54 @@ test("price feed falls back to CoinPaprika when SafeTrade blocks the server", as
   assert.equal(p?.usd, 0.6);
   assert.equal(p?.ngn, 780);
   assert.equal(p?.source, "SafeTrade via CoinPaprika");
+});
+
+test("coingecko fallback: a recent, sane NOID price only", () => {
+  const now = Date.parse("2026-12-28T19:22:00Z");
+  const body = (usd: unknown, at: string) => ({ parano1d: { usd, last_updated_at: Date.parse(at) / 1000 } });
+  // The shape CoinGecko answered with on 2026-12-28.
+  assert.equal(noidUsdFromGecko({ parano1d: { usd: 0.130892, last_updated_at: 1798485718 } }, now), 0.130892);
+  assert.equal(noidUsdFromGecko(body(0.13, "2026-12-28T16:00:00Z"), now), null, "too old");
+  assert.equal(noidUsdFromGecko(body(0.13, "2026-12-28T20:00:00Z"), now), null, "from the future");
+  assert.equal(noidUsdFromGecko(body("0.13", "2026-12-28T19:21:00Z"), now), null);
+  assert.equal(noidUsdFromGecko({ parano1d: { usd: 0.13 } }, now), null, "no time: age unknown");
+  assert.equal(noidUsdFromGecko({}, now), null, "NOID not listed");
+  assert.equal(noidUsdFromGecko({ status: { error_code: 429 } }, now), null);
+  assert.equal(noidUsdFromGecko(null, now), null);
+});
+
+test("price feed uses CoinGecko when SafeTrade blocks the server and CoinPaprika lists nothing", async () => {
+  const now = Date.parse("2026-12-28T19:22:00Z");
+  const asked: string[] = [];
+  let geckoDown = false;
+  const make = () =>
+    new PriceFeed({
+      now: () => now,
+      bases: ["https://blocked"],
+      geckoUrl: "https://gecko/price",
+      paprikaUrl: "https://paprika/markets",
+      log: () => {},
+      fetchJson: async (url) => {
+        asked.push(url);
+        if (url.startsWith("https://blocked")) throw new Error("HTTP 403 from blocked");
+        if (url === "https://gecko/price") {
+          if (geckoDown) throw new Error("HTTP 429 from gecko");
+          return { parano1d: { usd: 0.130892, last_updated_at: 1798485718 } };
+        }
+        // What CoinPaprika sent once it marked NOID inactive.
+        if (url === "https://paprika/markets") return [];
+        return { result: "success", rates: { NGN: 1500 } };
+      },
+    });
+  const p = await make().get();
+  assert.equal(p?.usd, 0.130892);
+  assert.equal(p?.source, "SafeTrade via CoinGecko");
+  assert.ok(!asked.includes("https://paprika/markets"), "the second mirror is not asked when the first answers");
+
+  // Both mirrors without a price: no price rather than a guess.
+  geckoDown = true;
+  assert.equal(await make().get(), null);
+  assert.ok(asked.includes("https://paprika/markets"));
 });
 
 test("fx rates: only supported, sane currencies; fetched hourly; old copy used while the feed is down", async () => {

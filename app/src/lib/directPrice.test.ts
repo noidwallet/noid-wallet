@@ -1,7 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createDirectPrice, DIRECT_SOURCE, noidUsdFromPaprika, PAPRIKA_MARKETS_URL } from './directPrice';
+import {
+  createDirectPrice,
+  directSource,
+  GECKO_PRICE_URL,
+  noidUsdFromGecko,
+  noidUsdFromPaprika,
+  PAPRIKA_MARKETS_URL,
+} from './directPrice';
 
 const T0 = Date.parse('2026-10-20T12:00:00Z');
 const market = (pair: string, price: unknown, at: number, volume = 1000) => ({
@@ -9,6 +16,7 @@ const market = (pair: string, price: unknown, at: number, volume = 1000) => ({
   last_updated: new Date(at).toISOString(),
   quotes: { USD: { price, volume_24h: volume } },
 });
+const gecko = (usd: unknown, at: number) => ({ parano1d: { usd, last_updated_at: Math.floor(at / 1000) } });
 
 test('picks a recent NOID market, NOID/USDT first, and ignores stale or broken quotes', () => {
   assert.equal(
@@ -21,17 +29,31 @@ test('picks a recent NOID market, NOID/USDT first, and ignores stale or broken q
   assert.equal(noidUsdFromPaprika({ error: 'blocked' }, T0), null);
 });
 
+test('CoinGecko answer: a recent, sane NOID price only', () => {
+  assert.equal(noidUsdFromGecko(gecko(0.13, T0 - 60_000), T0), 0.13);
+  assert.equal(noidUsdFromGecko(gecko(0.13, T0 - 3 * 3600_000), T0), null, 'too old');
+  assert.equal(noidUsdFromGecko(gecko(0.13, T0 + 3600_000), T0), null, 'from the future');
+  assert.equal(noidUsdFromGecko(gecko('0.13', T0), T0), null, 'not a number');
+  assert.equal(noidUsdFromGecko(gecko(0, T0), T0), null);
+  assert.equal(noidUsdFromGecko({ parano1d: { usd: 0.13 } }, T0), null, 'no time: age unknown');
+  assert.equal(noidUsdFromGecko({ bitcoin: { usd: 90000, last_updated_at: T0 / 1000 } }, T0), null, 'another coin');
+  assert.equal(noidUsdFromGecko({}, T0), null, 'NOID not listed');
+  assert.equal(noidUsdFromGecko([], T0), null);
+  assert.equal(noidUsdFromGecko(null, T0), null);
+});
+
 test('phone price: server rates, caching, age, and a one-off jump held back', async () => {
   let now = T0;
   let usd = 0.6;
-  let paprikaCalls = 0;
+  let geckoCalls = 0;
   let fxCalls = 0;
   const dp = createDirectPrice({
     now: () => now,
     fetchJson: async (url) => {
-      assert.equal(url, PAPRIKA_MARKETS_URL);
-      paprikaCalls++;
-      return [market('NOID/USDT', usd, now)];
+      // The first site answers, so the backup is never asked.
+      assert.equal(url, GECKO_PRICE_URL);
+      geckoCalls++;
+      return gecko(usd, now);
     },
   });
   const fx = async () => {
@@ -43,13 +65,13 @@ test('phone price: server rates, caching, age, and a one-off jump held back', as
   assert.equal(p?.usd, 0.6);
   assert.equal(p?.ngn, 900);
   assert.deepEqual(p?.rates, { NGN: 1500, EUR: 0.9 });
-  assert.equal(p?.source, DIRECT_SOURCE);
+  assert.equal(p?.source, directSource('CoinGecko'));
   assert.equal(p?.ageMs, 0);
 
   // Within two minutes the same answer is reused, and its age grows.
   now += 60_000;
   const again = await dp.get(fx);
-  assert.equal(paprikaCalls, 1);
+  assert.equal(geckoCalls, 1);
   assert.equal(again?.ageMs, 60_000);
 
   // A doubled price is held back once, then accepted when seen again.
@@ -86,4 +108,52 @@ test('phone price: no rates still gives USD; blocked source gives the last price
   assert.equal(stale?.ageMs, 5 * 60_000);
   now += 30 * 60_000;
   assert.equal(await dp.get(noFx), null, 'too old: no price rather than a wrong one');
+});
+
+test('phone price: a site that stopped listing NOID or is down is skipped for the next one', async () => {
+  let now = T0;
+  let geckoMode: 'ok' | 'empty' | 'down' | 'stale' = 'empty';
+  let paprikaListed = true;
+  const asked: string[] = [];
+  const dp = createDirectPrice({
+    now: () => now,
+    fetchJson: async (url) => {
+      asked.push(url);
+      if (url === GECKO_PRICE_URL) {
+        if (geckoMode === 'down') throw new Error('HTTP 429');
+        if (geckoMode === 'empty') return {};
+        return gecko(0.13, geckoMode === 'stale' ? now - 5 * 3600_000 : now);
+      }
+      assert.equal(url, PAPRIKA_MARKETS_URL);
+      // What CoinPaprika sent once it marked NOID inactive: an empty list.
+      return paprikaListed ? [market('NOID/USDT', 0.14, now)] : [];
+    },
+  });
+  const noFx = async () => null;
+
+  const viaBackup = await dp.get(noFx);
+  assert.equal(viaBackup?.usd, 0.14);
+  assert.equal(viaBackup?.source, directSource('CoinPaprika'));
+  assert.deepEqual(asked, [GECKO_PRICE_URL, PAPRIKA_MARKETS_URL]);
+
+  for (const mode of ['down', 'stale'] as const) {
+    geckoMode = mode;
+    now += 3 * 60_000;
+    assert.equal((await dp.get(noFx))?.source, directSource('CoinPaprika'), mode);
+  }
+
+  // The backup stops listing NOID while the first site is fine: the price stays.
+  geckoMode = 'ok';
+  paprikaListed = false;
+  now += 3 * 60_000;
+  const viaFirst = await dp.get(noFx);
+  assert.equal(viaFirst?.usd, 0.13);
+  assert.equal(viaFirst?.source, directSource('CoinGecko'));
+
+  // Neither has it: the last price for a while, then none.
+  geckoMode = 'empty';
+  now += 3 * 60_000;
+  assert.equal((await dp.get(noFx))?.usd, 0.13);
+  now += 31 * 60_000;
+  assert.equal(await dp.get(noFx), null);
 });

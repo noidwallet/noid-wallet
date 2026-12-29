@@ -1,7 +1,7 @@
 // Diagnose the NOID price feed from this machine: which SafeTrade API base
 // answers, whether it lists a NOID market, and whether the naira rate loads.
 // Run: npm run price-check
-import { PAPRIKA_MARKETS_URL, PriceFeed, SAFETRADE_BASES, noidUsdFromPaprika, noidUsdFromPeatio } from "../src/price.js";
+import { GECKO_PRICE_URL, PAPRIKA_MARKETS_URL, PriceFeed, SAFETRADE_BASES, noidUsdFromGecko, noidUsdFromPaprika, noidUsdFromPeatio } from "../src/price.js";
 
 const UA = "Mozilla/5.0 (noid-wallet-server)";
 
@@ -34,6 +34,10 @@ for (const base of SAFETRADE_BASES) {
   console.log(`  NOID price: ${usd ? `$${usd}` : "not found"}`);
   if (usd) break;
 }
+
+const gecko = await get(GECKO_PRICE_URL);
+const geckoUsd = noidUsdFromGecko(gecko.json, Date.now());
+console.log(`\nCoinGecko fallback: ${gecko.status}, NOID price: ${geckoUsd ? `$${geckoUsd}` : "not found"}`);
 
 const pap = await get(PAPRIKA_MARKETS_URL);
 const papUsd = noidUsdFromPaprika(pap.json, Date.now());

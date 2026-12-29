@@ -43,9 +43,10 @@ export default function CurrencyPicker() {
     <Screen scroll header={{ title: 'Show values in' }}>
       <Body muted>NOID always moves as NOID. This only changes the value shown next to amounts, at today’s price.</Body>
       <Body muted>
-        To check the price your wallet server sends, your phone also asks CoinPaprika for the NOID price when you start using a currency.
-        CoinPaprika sees your phone’s internet address and nothing about your wallet.
+        Your phone also asks a public price site for the NOID price (CoinGecko, or CoinPaprika as a backup): to check the price your
+        wallet server sends, and when your server has no price. That site sees your phone’s internet address and nothing about your wallet.
       </Body>
+      {w.price?.source.includes('CoinGecko') ? <Body muted>Price data powered by CoinGecko.</Body> : null}
       <Field
         label="Search"
         value={query}
