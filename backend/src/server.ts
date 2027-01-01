@@ -7,6 +7,7 @@ export { clientKey } from "./gate.js";
 import { registerAssetRoutes, type AssetDeps } from "./assets.js";
 import { registerHeaderRoutes, type HeaderDeps } from "./headers.js";
 import { registerNativeRoutes, type NativeDeps } from "./native.js";
+import { registerTradeRoutes, type TradeDeps } from "./trade.js";
 import { registerPublishRoutes, type Publisher } from "./publish.js";
 import type { Db } from "./db.js";
 import type { Indexer } from "./indexer.js";
@@ -105,6 +106,7 @@ export async function buildServer(
     assets?: AssetDeps;
     headers?: HeaderDeps;
     native?: NativeDeps;
+    trade?: TradeDeps;
     publisher?: Publisher | null;
   },
 ): Promise<FastifyInstance> {
@@ -159,6 +161,7 @@ export async function buildServer(
   const assets = registerAssetRoutes(app, opts.assets);
   registerHeaderRoutes(app, opts.headers);
   registerNativeRoutes(app, opts.native);
+  registerTradeRoutes(app, opts.trade);
   if (opts.publisher) registerPublishRoutes(app, opts.publisher);
 
   // Every phone polls /v1/status: answer from a 2-second cache so a burst of
@@ -188,7 +191,7 @@ export async function buildServer(
       relayFloor: mempool.fee_floor,
       mempool: { size: mempool.size, capacity: mempool.capacity },
       indexer: { indexedHeight: indexer.indexedHeight, healthy: indexer.lastError === null },
-      features: { price: !!opts.price, push: !!opts.notifier, assets: true, media: assets.mediaEnabled, headers: true, nativeSend: true, nativeActions: true, publish: !!opts.publisher?.enabled },
+      features: { price: !!opts.price, push: !!opts.notifier, assets: true, media: assets.mediaEnabled, headers: true, nativeSend: true, nativeActions: true, trade: true, publish: !!opts.publisher?.enabled },
       ...(opts.app?.latest || opts.app?.min ? { app: { latest: opts.app.latest ?? null, min: opts.app.min ?? null } } : {}),
     };
   });

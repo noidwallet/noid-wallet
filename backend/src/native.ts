@@ -16,8 +16,8 @@ import { rpc as nodeRpc, RpcError, type MempoolStats, type NodeStatus, type RpcM
  * /v1/submit. Nothing served here is trusted by the phone.
  *
  * Offered: token and NFT transfers, creating an NFT collection, minting NFTs
- * into the phone's own collection, and burning (redeeming) tokens. No
- * trading, listing or token launches.
+ * into the phone's own collection, and burning (redeeming) tokens. Trades
+ * have their own route (trade.ts). No listing or token launches.
  */
 
 const ADDRESS_RE = /^o1[02-9ac-hj-np-z]{20,100}$/;
@@ -50,21 +50,21 @@ type Body = {
   metadataHashes?: unknown;
 };
 
-function badRequest(message: string) {
+export function badRequest(message: string) {
   return Object.assign(new Error(message), { statusCode: 400, code: "bad_request" });
 }
 
-function address(v: unknown, what: string): string {
+export function address(v: unknown, what: string): string {
   if (typeof v !== "string" || !ADDRESS_RE.test(v)) throw badRequest(`${what} is not a valid NOID address.`);
   return v;
 }
 
-function id(v: unknown, what: string): string {
+export function id(v: unknown, what: string): string {
   if (typeof v !== "string" || !ID_RE.test(v)) throw badRequest(`${what} must be 64 lowercase hex characters.`);
   return v;
 }
 
-function u64(v: unknown, what: string, min: bigint): string {
+export function u64(v: unknown, what: string, min: bigint): string {
   if (typeof v !== "string" || !U64_RE.test(v)) throw badRequest(`${what} must be a whole number.`);
   const n = BigInt(v);
   if (n < min || n > U64_MAX) throw badRequest(`${what} is out of range.`);
