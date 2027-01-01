@@ -363,6 +363,18 @@ fn dispatch(method: &str, json: &str) -> Result<Value, Error> {
             Ok(serde_json::to_value(media).unwrap())
         }
 
+        // Trades (trade.rs): check the server's plan for the review screen.
+        "checkTrade" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                owner: String,
+                request: crate::trade::TradeRequest,
+            }
+            let a: A = args(json)?;
+            Ok(serde_json::to_value(crate::trade::check_trade(&a.owner, &a.request)?).unwrap())
+        }
+
         // NFT collections, minting and token burns (native_actions.rs).
         "checkNativeAction" => {
             #[derive(Deserialize)]

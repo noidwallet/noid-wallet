@@ -14,6 +14,7 @@ pub mod keys;
 pub mod media;
 pub mod native_actions;
 pub mod native_send;
+pub mod trade;
 pub mod tx;
 
 #[cfg(target_os = "android")]
