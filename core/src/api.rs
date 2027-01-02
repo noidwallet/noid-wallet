@@ -374,6 +374,19 @@ fn dispatch(method: &str, json: &str) -> Result<Value, Error> {
             let a: A = args(json)?;
             Ok(serde_json::to_value(crate::trade::check_trade(&a.owner, &a.request)?).unwrap())
         }
+        // The phone's own quote from the token's market record (the swap screen).
+        "quoteTrade" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                asset_id: String,
+                market: crate::assets::MarketDetails,
+                side: crate::trade::Side,
+                gross_input: String,
+            }
+            let a: A = args(json)?;
+            Ok(serde_json::to_value(crate::trade::quote_trade(&a.asset_id, &a.market, a.side, &a.gross_input)?).unwrap())
+        }
 
         // NFT collections, minting and token burns (native_actions.rs).
         "checkNativeAction" => {

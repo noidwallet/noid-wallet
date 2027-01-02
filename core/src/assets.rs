@@ -19,11 +19,11 @@ use std::io::Read;
 use std::path::Path;
 
 use noid_tx::native_assets::{
-    launch::{sequential::quote_curve_exact_input, LaunchOpening, LaunchSide},
+    launch::{sequential::quote_curve_exact_input, LaunchDefinition, LaunchOpening, LaunchSide, LaunchState},
     market::{sequential::quote_exact_input, MarketDefinition, MarketOpening, PoolPhase, PoolState},
     native_sequence,
     nft_market::{ListingState, NftMarketOpening},
-    NativeOpening, MAX_NATIVE_OPENING_BYTES, TOKEN_DECIMALS,
+    FungibleDefinition, NativeOpening, TokenReserve, MAX_NATIVE_OPENING_BYTES, TOKEN_DECIMALS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -43,6 +43,7 @@ fn bad(message: &str) -> Error {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct Holding {
     pub root: String,
@@ -69,6 +70,7 @@ pub struct HoldingsPage {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct CatalogItem {
     pub key: String,
     pub primary: Holding,
@@ -76,6 +78,7 @@ pub struct CatalogItem {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub struct MarketDetails {
     pub height: u64,
@@ -265,20 +268,31 @@ pub fn check_holdings(owner: &str, page: &HoldingsPage) -> Result<Value, Error> 
     }))
 }
 
-/// A token's public definition and market, from the node's market record.
-///
-/// With `units`, also what selling that many units into the market right now
-/// would pay in μNOID (after a DEX pool's fee, before network and request
-/// fees), quoted with the official sequential trade rules. Unlike
-/// units × price, this can never exceed the locked NOID in the market, so a
-/// token whose creator set a high price but that holds little NOID is not
-/// shown as worth much.
-pub fn check_token(asset_id: &str, details: &MarketDetails, units: Option<u64>) -> Result<Value, Error> {
+/// Where a token trades: its launch curve, or its NOID pool once the launch
+/// has ended.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TokenMarket {
+    Curve { def: LaunchDefinition, state: LaunchState },
+    Dex { def: MarketDefinition, state: PoolState },
+}
+
+/// A token's definition, backing and market, decoded from the node's market
+/// record and checked against each other and against the token asked for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TokenTerms {
+    pub token: FungibleDefinition,
+    pub reserve: TokenReserve,
+    pub market: TokenMarket,
+}
+
+/// Decode and check a market record. `None` when the node knows no market for
+/// this token.
+pub(crate) fn token_terms(asset_id: &str, details: &MarketDetails) -> Result<Option<TokenTerms>, Error> {
     let asset = digest_hex(asset_id)?;
     digest_hex(&details.block_hash)?;
     digest_hex(&details.state_root)?;
     let Some(item) = &details.item else {
-        return Ok(json!({ "assetId": asset_id, "known": false }));
+        return Ok(None);
     };
     if item.related.len() != 2 {
         return Err(bad("The token's terms are incomplete."));
@@ -307,8 +321,7 @@ pub fn check_token(asset_id: &str, details: &MarketDetails, units: Option<u64>) 
     if item.key != hex::encode(expected_key) {
         return Err(bad("The server sent a different token."));
     }
-    // Price: NOID base units per token base unit = numerator / denominator.
-    let (phase, numerator, denominator, ready, sell) = match (opening, dependency) {
+    let market = match (opening, dependency) {
         (
             NativeOpening::Launch(LaunchOpening::State(state)),
             Some(NativeOpening::Launch(LaunchOpening::Definition(def))),
@@ -319,6 +332,32 @@ pub fn check_token(asset_id: &str, details: &MarketDetails, units: Option<u64>) 
             {
                 return Err(bad("The token's launch differs from the token."));
             }
+            TokenMarket::Curve { def, state }
+        }
+        (
+            NativeOpening::Market(MarketOpening::Pool(state)),
+            Some(NativeOpening::Market(MarketOpening::Definition(def))),
+        ) if def.base_is_noid() && def.quote == token.asset => TokenMarket::Dex { def, state },
+        _ => return Err(bad("The server sent an unsupported token market.")),
+    };
+    Ok(Some(TokenTerms { token, reserve, market }))
+}
+
+/// A token's public definition and market, from the node's market record.
+///
+/// With `units`, also what selling that many units into the market right now
+/// would pay in μNOID (after a DEX pool's fee, before network and request
+/// fees), quoted with the official sequential trade rules. Unlike
+/// units × price, this can never exceed the locked NOID in the market, so a
+/// token whose creator set a high price but that holds little NOID is not
+/// shown as worth much.
+pub fn check_token(asset_id: &str, details: &MarketDetails, units: Option<u64>) -> Result<Value, Error> {
+    let Some(TokenTerms { token, reserve, market }) = token_terms(asset_id, details)? else {
+        return Ok(json!({ "assetId": asset_id, "known": false }));
+    };
+    // Price: NOID base units per token base unit = numerator / denominator.
+    let (phase, numerator, denominator, ready, sell) = match market {
+        TokenMarket::Curve { def, state } => {
             let sold = def
                 .initial_supply
                 .checked_sub(state.inventory_units)
@@ -331,14 +370,10 @@ pub fn check_token(asset_id: &str, details: &MarketDetails, units: Option<u64>) 
                 .map(|q| q.output());
             ("curve", price.numerator, price.denominator, state.phase == PoolPhase::Idle, sell)
         }
-        (
-            NativeOpening::Market(MarketOpening::Pool(state)),
-            Some(NativeOpening::Market(MarketOpening::Definition(def))),
-        ) if def.base_is_noid() && def.quote == token.asset => {
+        TokenMarket::Dex { def, state } => {
             let sell = units.filter(|&u| u > 0).and_then(|u| dex_sell_value(def, state, u));
             ("dex", state.base_reserve, state.quote_reserve, state.phase == PoolPhase::Idle, sell)
         }
-        _ => return Err(bad("The server sent an unsupported token market.")),
     };
     Ok(json!({
         "assetId": asset_id,
@@ -554,6 +589,77 @@ pub fn check_image_file(path: &Path, image: &MediaImage) -> Result<(), Error> {
         return Err(bad("The picture differs from what the token committed to."));
     }
     Ok(())
+}
+
+/// Token markets built with the official constructors, for the tests here and
+/// in trade.rs.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+    use noid_poseidon2b::primitives::Address;
+    use noid_tx::native_assets::launch::sequential::TradeState;
+    use noid_tx::native_assets::{GenesisAnchor, IssuanceRoute, NATIVE_CREATION_TAG};
+
+    const SUPPLY: u64 = 100_000 * 1_000_000;
+
+    fn issuer() -> Address {
+        parse_address("o1wrznmh6td3mgg9mu0a3kkxxn2lnfu827uykrnpaa90mex8su9zcs5sjxrk").unwrap()
+    }
+
+    fn record(opening: NativeOpening, dependency: Option<NativeOpening>, slot: u32, seq: u64) -> Holding {
+        Holding {
+            root: hex::encode(opening.root().0),
+            kind: opening.kind() as u16,
+            opening_hex: hex::encode(opening.to_bytes().unwrap()),
+            dependency_hex: dependency.map(|d| hex::encode(d.to_bytes().unwrap())),
+            slot_index: slot,
+            creation_id: (NATIVE_CREATION_TAG | seq).to_string(),
+            amount_micronoid: opening.amount_micronoid().to_string(),
+            unlock_height: opening.unlock_height().to_string(),
+            reserved: false,
+        }
+    }
+
+    /// A launchpad token and its launch.
+    pub fn launch() -> (FungibleDefinition, LaunchDefinition) {
+        let anchor = GenesisAnchor {
+            chain: [4; 32],
+            owner: issuer(),
+            input: noid_tx::TxInput { slot_index: 77, amount: 200_000_000, creation_id: 12 },
+        };
+        let token = FungibleDefinition::from_genesis(&anchor, SUPPLY, IssuanceRoute::Launchpad, [3; 32]).unwrap();
+        (token, LaunchDefinition::from_genesis(&anchor, token).unwrap())
+    }
+
+    fn details(primary: NativeOpening, dependency: NativeOpening, token: FungibleDefinition, height: u64) -> MarketDetails {
+        let reserve = TokenReserve::from_definition(&token, 100_000_000).unwrap();
+        let item = CatalogItem {
+            key: format!("8000{}", hex::encode(token.asset.0)),
+            primary: record(primary, Some(dependency), 1, 1),
+            related: vec![
+                record(NativeOpening::FungibleDefinition(token), None, 2, 2),
+                record(NativeOpening::TokenReserve(reserve), None, 3, 3),
+            ],
+        };
+        MarketDetails { height, block_hash: "11".repeat(32), state_root: "22".repeat(32), item: Some(item) }
+    }
+
+    /// The market record of a token on its launch curve with `sold` units sold.
+    pub fn curve_market(sold: u64, height: u64) -> (LaunchDefinition, LaunchState, MarketDetails) {
+        let (token, def) = launch();
+        let TradeState::Curve(state) = def.after_initial_purchase(sold).unwrap() else { panic!("still on the curve") };
+        let d = details(NativeOpening::Launch(LaunchOpening::State(state)), NativeOpening::Launch(LaunchOpening::Definition(def)), token, height);
+        (def, state, d)
+    }
+
+    /// The market record of the same token once its launch ended: its NOID pool.
+    pub fn pool_market(height: u64) -> (MarketDefinition, PoolState, MarketDetails) {
+        let (token, launch) = launch();
+        let def = launch.market_definition();
+        let state = launch.graduation_pool().unwrap();
+        let d = details(NativeOpening::Market(MarketOpening::Pool(state)), NativeOpening::Market(MarketOpening::Definition(def)), token, height);
+        (def, state, d)
+    }
 }
 
 #[cfg(test)]
